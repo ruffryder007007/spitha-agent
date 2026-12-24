@@ -1,0 +1,33 @@
+# Python / uv / build / test / lint artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+*.egg
+.coverage
+htmlcov/
+
+# Personal local config & runtime data (never commit private IPs, keys, or memories!)
+spitha.toml
+*.db
+*.db-wal
+*.db-shm
+spills/
+start-llama-server.*
+spitha-chat-*.md
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -1,0 +1,48 @@
+# Spitha (Σπίθα) example configuration
+# Copy to `./spitha.toml` (gitignored) or `~/.config/spitha/config.toml`
+# (Windows: `%APPDATA%\spitha\config.toml`), or run `spitha init`.
+
+theme = "auto"  # "auto" (Omarchy live theme) | "tokyo-night" | "catppuccin" | "amber" | "minimal"
+temperature = 0.6
+top_p = 0.95
+
+[server]
+# Local llama-server default; for a remote Gaming PC over LAN/Tailscale use e.g.:
+# base_url = "http://<GAMING_PC_IP>:8081"
+base_url = "http://127.0.0.1:8080"
+api_key = ""
+model = "local"
+slot_id = 0
+cache_prompt = true
+timeout_s = 300.0
+backend = "auto"  # "auto" | "llama-server" | "openai"
+
+[context]
+n_ctx = 16384
+compact_threshold = 0.75
+max_tool_output_chars = 3000
+keep_recent_turns = 2
+reserve_output_tokens = 2048
+
+[memory]
+enabled = true
+max_preamble_chars = 1600
+
+# Lightweight KV-safe agent identity (~40 tokens, frozen once in the static prefix — 0ms overhead)
+[agent]
+name = "Spitha"
+user_name = ""
+role = ""
+style = "Concise, direct, and technical. Lead with answers and code."
+max_identity_chars = 400
+
+# Optional lazy-loaded MCP servers (schemas are NOT injected into the static prompt):
+# [[mcp_servers]]
+# name = "filesystem"
+# transport = "stdio"
+# command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+#
+# [[mcp_servers]]
+# name = "internal-api"
+# transport = "http"
+# url = "http://127.0.0.1:9000/mcp"
