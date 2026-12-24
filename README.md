@@ -62,26 +62,35 @@ Run `spitha profiles` to inspect all built-in profiles and live VRAM/RAM budgets
 
 ### 1. Install & Run 30-Second Setup (`spitha init`)
 
-Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (works identically on Linux and Windows):
+Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (works identically on Linux and Windows).
+
+**One-line global install** (from [github.com/ruffryder007007/spitha-agent](https://github.com/ruffryder007007/spitha-agent)):
 
 ```bash
-git clone <your-repo-url> agent-harness
-cd agent-harness
-uv sync
+uv tool install git+https://github.com/ruffryder007007/spitha-agent.git
 
 # Interactive 30-second onboarding wizard (auto-discovers local llama-server / LM Studio / Ollama,
 # configures LAN/Tailscale Gaming PC URL, optional lightweight agent identity, and theme):
-uv run spitha init
+spitha init
 
 # Or non-interactive quick setup:
-uv run spitha init --yes --url http://192.168.1.50:8080 --name Atlas --user-name Alex --local
+spitha init --yes --url http://192.168.1.50:8080 --name Atlas --user-name Alex --local
+```
+
+**Or clone and run from source:**
+
+```bash
+git clone https://github.com/ruffryder007007/spitha-agent.git
+cd spitha-agent
+uv sync
+uv run spitha init
 ```
 
 Verify the CLI works:
 
 ```bash
-uv run spitha --help
-uv run spitha profiles
+spitha --help      # or: uv run spitha --help
+spitha profiles    # or: uv run spitha profiles
 ```
 
 ---

@@ -40,6 +40,11 @@ dev = [
 [project.scripts]
 spitha = "spitha.cli.app:main"
 
+[project.urls]
+Homepage = "https://github.com/ruffryder007007/spitha-agent"
+Repository = "https://github.com/ruffryder007007/spitha-agent"
+Issues = "https://github.com/ruffryder007007/spitha-agent/issues"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/spitha"]
 
