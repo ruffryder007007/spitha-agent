@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,13 @@ from spitha.tuner.hf import HFLaunchRecommendation, HFModelCandidate, HFQuantOpt
 from spitha.types import Message, StreamEvent, ToolCall, ToolResult, TurnTimings
 
 runner = CliRunner()
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI SGR escape sequences so CLI assertions work under FORCE_COLOR / CI."""
+    return _ANSI_RE.sub("", text)
 
 
 # ---------------------------------------------------------------------------
@@ -286,30 +294,33 @@ def test_session_stats_aggregates() -> None:
 def test_cli_help() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
+    out = _strip_ansi(result.output)
     for cmd in ("init", "chat", "ask", "discover", "launch", "profiles", "bench", "doctor", "memory", "config"):
-        assert cmd in result.output
+        assert cmd in out
 
 
 def test_cli_profiles() -> None:
     result = runner.invoke(app, ["profiles"])
     assert result.exit_code == 0
-    assert "qwen3-coder-30b-a3b" in result.output
-    assert "qwen3-30b-a3b" in result.output
-    assert "gpt-oss-20b" in result.output
-    assert "qwen3-14b" in result.output
-    assert "qwen3-8b" in result.output
-    assert "--n-cpu-moe" in result.output
+    out = _strip_ansi(result.output)
+    assert "qwen3-coder-30b-a3b" in out
+    assert "qwen3-30b-a3b" in out
+    assert "gpt-oss-20b" in out
+    assert "qwen3-14b" in out
+    assert "qwen3-8b" in out
+    assert "--n-cpu-moe" in out
 
 
 def test_cli_launch_profile_and_scripts(tmp_path: Path) -> None:
     res = runner.invoke(app, ["launch", "qwen3-30b-a3b"])
     assert res.exit_code == 0
-    assert "Qwen3-30B-A3B" in res.output
-    assert "--n-cpu-moe" in res.output
-    assert "-fa on" in res.output
-    assert "-ctk q8_0" in res.output
-    assert "-np 1" in res.output
-    assert "--cache-reuse 256" in res.output
+    out = _strip_ansi(res.output)
+    assert "Qwen3-30B-A3B" in out
+    assert "--n-cpu-moe" in out
+    assert "-fa on" in out
+    assert "-ctk q8_0" in out
+    assert "-np 1" in out
+    assert "--cache-reuse 256" in out
 
     ps1_path = tmp_path / "start.ps1"
     res_ps1 = runner.invoke(
@@ -395,24 +406,25 @@ def test_cli_memory_crud_and_stats(tmp_path: Path) -> None:
         ],
     )
     assert res_add.exit_code == 0
-    assert "Saved memory #1" in res_add.output
-    assert "[pinned]" in res_add.output
+    add_out = _strip_ansi(res_add.output)
+    assert "Saved memory #1" in add_out
+    assert "[pinned]" in add_out
 
     res_search = runner.invoke(app, ["memory", "search", "4070", "--db", str(db)])
     assert res_search.exit_code == 0
-    assert "RTX 4070 SUPER" in res_search.output
+    assert "RTX 4070 SUPER" in _strip_ansi(res_search.output)
 
     res_list = runner.invoke(app, ["memory", "list", "--db", str(db)])
     assert res_list.exit_code == 0
-    assert "RTX 4070 SUPER" in res_list.output
+    assert "RTX 4070 SUPER" in _strip_ansi(res_list.output)
 
     res_stats = runner.invoke(app, ["memory", "stats", "--db", str(db)])
     assert res_stats.exit_code == 0
-    assert "Spitha Memory Stats" in res_stats.output
+    assert "Spitha Memory Stats" in _strip_ansi(res_stats.output)
 
     res_del = runner.invoke(app, ["memory", "delete", "1", "--db", str(db)])
     assert res_del.exit_code == 0
-    assert "Deleted memory #1" in res_del.output
+    assert "Deleted memory #1" in _strip_ansi(res_del.output)
 
 
 def test_cli_doctor_mocked_optimal_and_multi_slot_warning(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -450,19 +462,21 @@ def test_cli_doctor_mocked_optimal_and_multi_slot_warning(monkeypatch: pytest.Mo
     monkeypatch.setattr("spitha.cli.app.LLMClient", _make_mock_client(total_slots=1))
     res_ok = runner.invoke(app, ["doctor", "--url", "http://127.0.0.1:8080"])
     assert res_ok.exit_code == 0
-    assert "qwen3-coder-30b-a3b" in res_ok.output
-    assert "b5432-abcdef0" in res_ok.output
-    assert "Qwen3-Coder-30B-A3B-Q4_K_M.gguf" in res_ok.output
-    assert "winget upgrade ggml.llamacpp" in res_ok.output
-    assert "16,384" in res_ok.output
-    assert "optimal -np 1" in res_ok.output
+    ok_out = _strip_ansi(res_ok.output)
+    assert "qwen3-coder-30b-a3b" in ok_out
+    assert "b5432-abcdef0" in ok_out
+    assert "Qwen3-Coder-30B-A3B-Q4_K_M.gguf" in ok_out
+    assert "winget upgrade ggml.llamacpp" in ok_out
+    assert "16,384" in ok_out
+    assert "optimal -np 1" in ok_out
 
     # 2. Misconfigured multi-slot server warns user
     monkeypatch.setattr("spitha.cli.app.LLMClient", _make_mock_client(total_slots=4))
     res_warn = runner.invoke(app, ["doctor", "--url", "http://127.0.0.1:8080"])
     assert res_warn.exit_code == 0
-    assert "4 parallel slots" in res_warn.output
-    assert "-np 1" in res_warn.output
+    warn_out = _strip_ansi(res_warn.output)
+    assert "4 parallel slots" in warn_out
+    assert "-np 1" in warn_out
 
 
 def test_cli_bench_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -516,9 +530,10 @@ def test_cli_bench_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("spitha.cli.app.benchmark_server", _fake_bench)
     res = runner.invoke(app, ["bench", "--url", "http://127.0.0.1:8080", "--turns", "2"])
     assert res.exit_code == 0
-    assert "KV-Cache Multi-Turn Benchmark" in res.output
-    assert "5.91x speedup" in res.output
-    assert "Well-tuned!" in res.output
+    bench_out = _strip_ansi(res.output)
+    assert "KV-Cache Multi-Turn Benchmark" in bench_out
+    assert "5.91x speedup" in bench_out
+    assert "Well-tuned!" in bench_out
 
 
 def test_cli_ask_json_mocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -612,10 +627,11 @@ def test_cli_discover_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured["sort"] == "lastModified"
     assert captured["moe_only"] is True
     assert captured["limit"] == 5
-    # Verify key content appears (handle line-folding in narrow test terminal)
-    flat = res.output.replace("\n", "")
+    # Verify key content appears (strip ANSI and handle line-folding in narrow test terminal)
+    clean_out = _strip_ansi(res.output)
+    flat = clean_out.replace("\n", "")
     assert "unsloth/Qwen3.5-35B-A3B-GGUF" in flat
-    assert "UD-Q4_K_XL" in res.output
+    assert "UD-Q4_K_XL" in clean_out
     assert "spitha launch hf:unsloth/Qwen3.5-35B-A3B-GGUF" in flat
 
 
@@ -685,9 +701,10 @@ def test_cli_launch_hf_mocked_and_scripts(
     )
     assert res_ps1.exit_code == 0
     assert captured["repo_id"] == "hf:unsloth/Qwen3.5-35B-A3B-GGUF"
-    assert "UD-Q4_K_XL" in res_ps1.output
-    assert "IQ4_XS" in res_ps1.output
-    assert "-hf" in res_ps1.output
+    ps1_out_clean = _strip_ansi(res_ps1.output)
+    assert "UD-Q4_K_XL" in ps1_out_clean
+    assert "IQ4_XS" in ps1_out_clean
+    assert "-hf" in ps1_out_clean
     assert ps1_out.is_file()
     ps1_text = ps1_out.read_text(encoding="utf-8")
     assert "'-hf'" in ps1_text
@@ -907,11 +924,11 @@ async def test_tui_live_markdown_and_thinking_spinner_tty() -> None:
 def test_cli_chat_theme_option_and_validation() -> None:
     res_help = runner.invoke(app, ["chat", "--help"])
     assert res_help.exit_code == 0
-    assert "--theme" in res_help.output
+    assert "--theme" in _strip_ansi(res_help.output)
 
     res_bad = runner.invoke(app, ["chat", "--theme", "does-not-exist"])
     assert res_bad.exit_code == 1
-    assert "Unknown theme" in res_bad.output
+    assert "Unknown theme" in _strip_ansi(res_bad.output)
 
 
 # ---------------------------------------------------------------------------
