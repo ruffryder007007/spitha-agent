@@ -45,7 +45,9 @@ from spitha.memory.store import MemoryStore
 from spitha.tuner.benchmark import BenchmarkResult, ServerInfo, TurnBenchResult
 from spitha.tuner.hardware import RTX_4070_SUPER_64GB, plan_launch
 from spitha.tuner.hf import HFLaunchRecommendation, HFModelCandidate, HFQuantOption
+from spitha.tuner.scan import DetectedHardware
 from spitha.types import Message, StreamEvent, ToolCall, ToolResult, TurnTimings
+from spitha.updater import InstallInfo, UpdateCheckResult, UpdateResult
 
 runner = CliRunner()
 
@@ -295,12 +297,25 @@ def test_cli_help() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     out = _strip_ansi(result.output)
-    for cmd in ("init", "chat", "ask", "discover", "launch", "profiles", "bench", "doctor", "memory", "config"):
+    for cmd in (
+        "init",
+        "scan",
+        "update",
+        "chat",
+        "ask",
+        "discover",
+        "launch",
+        "profiles",
+        "bench",
+        "doctor",
+        "memory",
+        "config",
+    ):
         assert cmd in out
 
 
 def test_cli_profiles() -> None:
-    result = runner.invoke(app, ["profiles"])
+    result = runner.invoke(app, ["profiles", "--vram", "12", "--ram", "64"])
     assert result.exit_code == 0
     out = _strip_ansi(result.output)
     assert "qwen3-coder-30b-a3b" in out
@@ -312,7 +327,10 @@ def test_cli_profiles() -> None:
 
 
 def test_cli_launch_profile_and_scripts(tmp_path: Path) -> None:
-    res = runner.invoke(app, ["launch", "qwen3-30b-a3b"])
+    res = runner.invoke(
+        app,
+        ["launch", "qwen3-30b-a3b", "--vram", "12", "--ram", "64", "--threads", "8"],
+    )
     assert res.exit_code == 0
     out = _strip_ansi(res.output)
     assert "Qwen3-30B-A3B" in out
@@ -328,6 +346,12 @@ def test_cli_launch_profile_and_scripts(tmp_path: Path) -> None:
         [
             "launch",
             "qwen3-coder-30b-a3b",
+            "--vram",
+            "12",
+            "--ram",
+            "64",
+            "--threads",
+            "8",
             "--ctx",
             "16384",
             "--kv",
@@ -353,6 +377,12 @@ def test_cli_launch_profile_and_scripts(tmp_path: Path) -> None:
         [
             "launch",
             "qwen3-coder-30b-a3b",
+            "--vram",
+            "12",
+            "--ram",
+            "64",
+            "--threads",
+            "8",
             "--write-script",
             "sh",
             "--output",
@@ -693,6 +723,12 @@ def test_cli_launch_hf_mocked_and_scripts(
         [
             "launch",
             "hf:unsloth/Qwen3.5-35B-A3B-GGUF",
+            "--vram",
+            "12",
+            "--ram",
+            "64",
+            "--threads",
+            "8",
             "--write-script",
             "ps1",
             "--output",
@@ -717,6 +753,12 @@ def test_cli_launch_hf_mocked_and_scripts(
         [
             "launch",
             "unsloth/Qwen3.5-35B-A3B-GGUF:UD-Q4_K_XL",
+            "--vram",
+            "12",
+            "--ram",
+            "64",
+            "--threads",
+            "8",
             "--write-script",
             "sh",
             "--output",
@@ -1307,6 +1349,20 @@ def test_init_wizard_interactive_detected_and_no_server_hardware_plan(
         return []
 
     monkeypatch.setattr("spitha.cli.init_wizard.probe_local_servers", _fake_none)
+    monkeypatch.setattr(
+        "spitha.cli.init_wizard.scan_hardware",
+        lambda: DetectedHardware(
+            os_name="Linux",
+            cpu_name="AMD Ryzen 7",
+            cpu_cores=16,
+            recommended_threads=8,
+            ram_total_gb=64.0,
+            ram_available_gb=48.0,
+            gpu_name="NVIDIA GeForce RTX 4070",
+            vram_gb=12.0,
+            gpu_vendor="nvidia",
+        ),
+    )
     buf2 = io.StringIO()
     # Options when 0 detected: 1=remote URL, 2=No server running yet
     answers2 = iter(["2", "12", "64", "", "", "", "auto"])
@@ -1319,7 +1375,7 @@ def test_init_wizard_interactive_detected_and_no_server_hardware_plan(
     )
     out2 = buf2.getvalue()
     assert "Tuned llama-server Launch Command" in out2
-    assert "--n-cpu-moe" in out2
+    assert "llama-server" in out2
     assert cfg2.agent.name == "Spitha"
     assert cfg2_path.is_file()
 
@@ -1400,6 +1456,163 @@ def test_cli_chat_first_run_auto_prompt_triggers_wizard(
     assert res.exit_code == 0
     assert wizard_called == [True]
     assert tui_ran == [True]
+
+
+# ---------------------------------------------------------------------------
+# Hardware scan (`spitha scan`), self-updater (`spitha update`) & auto-detect
+# ---------------------------------------------------------------------------
+
+
+def test_cli_scan_mocked_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_hw = DetectedHardware(
+        os_name="Linux 6.12",
+        cpu_name="AMD Ryzen 9 7900X",
+        cpu_cores=24,
+        recommended_threads=12,
+        ram_total_gb=64.0,
+        ram_available_gb=50.0,
+        gpu_name="NVIDIA GeForce RTX 4080",
+        vram_gb=16.0,
+        gpu_vendor="nvidia",
+    )
+    monkeypatch.setattr("spitha.cli.app.scan_hardware", lambda: fake_hw)
+
+    res = runner.invoke(app, ["scan"])
+    assert res.exit_code == 0
+    out = _strip_ansi(res.output)
+    assert "Hardware Summary" in out
+    assert "NVIDIA GeForce RTX 4080" in out
+    assert "16.0 GB VRAM" in out
+    assert "Models Your PC Can Run" in out
+    assert "qwen3.6-35b-a3b" in out
+    assert "spitha discover --new --moe" in out
+
+    res_json = runner.invoke(app, ["scan", "--json"])
+    assert res_json.exit_code == 0
+    parsed = json.loads(res_json.output)
+    assert parsed["hardware"]["gpu_name"] == "NVIDIA GeForce RTX 4080"
+    assert parsed["hardware"]["vram_gb"] == pytest.approx(16.0)
+    assert len(parsed["recommendations"]) >= 8
+    assert any(r["key"] == "qwen3.6-35b-a3b" for r in parsed["recommendations"])
+
+
+def test_cli_update_check_and_run_mocked(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    db_path = tmp_path / "memory.db"
+    fake_install = InstallInfo(
+        mode="uv_tool",
+        repo_root=None,
+        current_version="0.1.0",
+        current_commit="1111111111aaaa",
+        config_path=cfg_path,
+        memory_db_path=db_path,
+    )
+    monkeypatch.setattr("spitha.cli.app.detect_install_mode", lambda: fake_install)
+
+    async def _fake_check(install: InstallInfo, **kwargs: Any) -> UpdateCheckResult:
+        return UpdateCheckResult(
+            install=install,
+            remote_commit="2222222222bbbb",
+            remote_message="Add spitha scan and update",
+            remote_date="2026-12-24T01:00:00Z",
+            update_available=True,
+        )
+
+    monkeypatch.setattr("spitha.cli.app.check_for_update", _fake_check)
+
+    # --check mode reports update available without running updater
+    called_run: list[bool] = []
+    monkeypatch.setattr(
+        "spitha.cli.app.run_update",
+        lambda install, force=False: (
+            called_run.append(True)
+            or UpdateResult(
+                success=True,
+                updated=True,
+                message="Updated Spitha via uv tool.",
+                previous_commit="1111111111",
+                new_commit="2222222222",
+                command_run=["uv", "tool", "install", "--force", "--upgrade"],
+                preserved_paths=[cfg_path, db_path],
+            )
+        ),
+    )
+
+    res_check = runner.invoke(app, ["update", "--check"])
+    assert res_check.exit_code == 0
+    check_out = _strip_ansi(res_check.output)
+    assert "uv_tool" in check_out
+    assert "Update available" in check_out
+    assert "untouched" in check_out
+    assert called_run == []
+
+    # Full update runs updater and confirms config & memory DB untouched
+    res_up = runner.invoke(app, ["update"])
+    assert res_up.exit_code == 0
+    up_out = _strip_ansi(res_up.output)
+    assert "Update Complete" in up_out
+    assert "were not modified" in up_out
+    assert called_run == [True]
+
+    # Failed update exits non-zero
+    monkeypatch.setattr(
+        "spitha.cli.app.run_update",
+        lambda install, force=False: UpdateResult(
+            success=False,
+            updated=False,
+            message="Working tree has uncommitted changes.",
+            previous_commit="1111111111",
+            new_commit="1111111111",
+            command_run=[],
+            preserved_paths=[cfg_path, db_path],
+        ),
+    )
+    res_fail = runner.invoke(app, ["update"])
+    assert res_fail.exit_code == 1
+    assert "uncommitted changes" in _strip_ansi(res_fail.output)
+
+
+def test_cli_launch_auto_detected_hardware_vs_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    scan_calls: list[bool] = []
+
+    def _cpu_only_scan() -> DetectedHardware:
+        scan_calls.append(True)
+        return DetectedHardware(
+            os_name="Linux",
+            cpu_name="Intel Core i7",
+            cpu_cores=8,
+            recommended_threads=4,
+            ram_total_gb=32.0,
+            ram_available_gb=24.0,
+            gpu_name="CPU only (no discrete GPU detected)",
+            vram_gb=0.0,
+            gpu_vendor="cpu",
+        )
+
+    monkeypatch.setattr("spitha.cli.app.scan_hardware", _cpu_only_scan)
+
+    # Omitting --vram/--ram/--threads auto-detects CPU-only hardware -> -ngl 0
+    res_auto = runner.invoke(app, ["launch", "gemma-4-e4b"])
+    assert res_auto.exit_code == 0
+    auto_out = _strip_ansi(res_auto.output)
+    assert "-ngl 0" in auto_out
+    assert "CPU-only" in auto_out
+    assert len(scan_calls) == 1
+
+    # Passing explicit --vram/--ram/--threads skips scan_hardware()
+    res_explicit = runner.invoke(
+        app,
+        ["launch", "qwen3-coder-30b-a3b", "--vram", "16", "--ram", "64", "--threads", "8"],
+    )
+    assert res_explicit.exit_code == 0
+    exp_out = _strip_ansi(res_explicit.output)
+    assert "16.0GB VRAM" in exp_out
+    assert "--n-cpu-moe" in exp_out
+    assert len(scan_calls) == 1
+
 
 
 

@@ -488,16 +488,22 @@ def build_llama_server_argv(plan: LaunchPlan, binary: str = "llama-server") -> l
     elif plan.is_moe and plan.n_cpu_moe > 0:
         argv.extend(["--n-cpu-moe", str(plan.n_cpu_moe)])
 
+    argv.extend(["-c", str(plan.n_ctx)])
+
+    if plan.flash_attn:
+        argv.extend(
+            [
+                "-fa",
+                "on",
+                "-ctk",
+                plan.kv_quant,
+                "-ctv",
+                plan.kv_quant,
+            ]
+        )
+
     argv.extend(
         [
-            "-c",
-            str(plan.n_ctx),
-            "-fa",
-            "on" if plan.flash_attn else "off",
-            "-ctk",
-            plan.kv_quant,
-            "-ctv",
-            plan.kv_quant,
             "-np",
             str(plan.n_parallel),
             "--cache-reuse",

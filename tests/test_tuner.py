@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import struct
 from pathlib import Path
@@ -15,11 +16,13 @@ from spitha.tuner import (
     OVERRIDE_ALL_EXPERTS_EXPR,
     RTX_4070_SUPER_64GB,
     BenchmarkResult,
+    DetectedHardware,
     GGUFError,
     ServerInfo,
     TurnBenchResult,
     benchmark_server,
     build_llama_server_argv,
+    compute_recommended_threads,
     custom_hardware,
     estimate_kv_cache_gb,
     get_profile,
@@ -31,15 +34,18 @@ from spitha.tuner import (
     parse_hf_quants,
     parse_hf_target,
     plan_launch,
+    recommend_models,
     render_bash_command,
     render_bash_script,
     render_powershell_command,
     render_powershell_script,
+    scan_hardware,
     search_hf_gguf,
     select_best_quant,
     suggest_tuning,
     write_launch_script,
 )
+from spitha.tuner import scan as scan_mod
 
 # ---------------------------------------------------------------------------
 # Helpers for building synthetic GGUF v2/v3 binaries in tests
@@ -106,13 +112,16 @@ def test_rtx_4070_super_default_profile_and_catalog() -> None:
 
     keys = {p.key for p in list_profiles()}
     assert {
+        "qwen3.6-35b-a3b",
         "qwen3-30b-a3b",
         "qwen3-coder-30b-a3b",
         "gpt-oss-20b",
         "nemotron-30b-a3b",
         "qwen3-14b",
+        "qwen3.5-9b",
         "qwen3-8b",
         "glm-4-9b",
+        "gemma-4-e4b",
     }.issubset(keys)
     assert get_profile("QWEN3-CODER-30B-A3B") == MODEL_PROFILES["qwen3-coder-30b-a3b"]
 
@@ -235,8 +244,13 @@ def test_custom_hardware_validation() -> None:
     assert plan.gpu_moe_layers == 48
     assert plan.fits_vram is True
 
+    # vram_gb=0 is valid for CPU-only machines; negative VRAM is rejected
+    cpu_hw = custom_hardware(vram_gb=0, ram_gb=32, cpu_threads=8)
+    assert cpu_hw.vram_gb == 0.0
+    assert "CPU" in cpu_hw.gpu_name
+
     with pytest.raises(ValueError, match="vram_gb"):
-        custom_hardware(vram_gb=0, ram_gb=32)
+        custom_hardware(vram_gb=-1, ram_gb=32)
 
 
 # ---------------------------------------------------------------------------
@@ -1063,6 +1077,275 @@ def test_select_best_quant_never_downgrades_to_sub4bit_for_vram_only() -> None:
     best_dense = select_best_quant(dense_opts, hardware=RTX_4070_SUPER_64GB)
     assert best_dense.quant == "Q4_K_M"
     assert best_dense.fits_vram_only is True
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform hardware scanner, CPU-only planning, and universal recommendations
+# ---------------------------------------------------------------------------
+
+
+def test_plan_launch_cpu_only_graceful_no_negative_headroom() -> None:
+    cpu_16 = custom_hardware(vram_gb=0.0, ram_gb=16.0, cpu_threads=6)
+    plan_small = plan_launch("gemma-4-e4b", hardware=cpu_16, n_ctx=16384)
+    assert plan_small.n_gpu_layers == 0
+    assert plan_small.n_cpu_moe == 0
+    assert plan_small.flash_attn is False
+    assert plan_small.estimated_vram_gb == 0.0
+    assert plan_small.vram_headroom_gb == 0.0
+    assert plan_small.fits_vram is True
+    assert plan_small.fits_ram is True
+    assert plan_small.estimated_ram_gb > plan_small.profile.file_size_gb
+
+    argv = build_llama_server_argv(plan_small)
+    assert "-ngl" in argv and argv[argv.index("-ngl") + 1] == "0"
+    assert "--n-cpu-moe" not in argv
+    assert "-fa" not in argv
+    assert "-ctk" not in argv
+
+    # 35B MoE does not fit in 16GB CPU-only RAM, but DOES fit in 32GB CPU-only RAM
+    plan_too_big = plan_launch("qwen3.6-35b-a3b", hardware=cpu_16, n_ctx=16384)
+    assert plan_too_big.fits_vram is True
+    assert plan_too_big.vram_headroom_gb == 0.0
+    assert plan_too_big.fits_ram is False
+    assert any("exceeds" in w for w in plan_too_big.warnings)
+
+    cpu_32 = custom_hardware(vram_gb=0.0, ram_gb=32.0, cpu_threads=8)
+    plan_moe_cpu = plan_launch("qwen3.6-35b-a3b", hardware=cpu_32, n_ctx=16384)
+    assert plan_moe_cpu.n_gpu_layers == 0
+    assert plan_moe_cpu.n_cpu_moe == 0
+    assert plan_moe_cpu.fits_ram is True
+    assert "--n-cpu-moe" not in build_llama_server_argv(plan_moe_cpu)
+
+
+def test_scan_hardware_nvidia_single_and_multi_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert compute_recommended_threads(2) == 1
+    assert compute_recommended_threads(4) == 2
+    assert compute_recommended_threads(16) == 8
+    assert compute_recommended_threads(32) == 12
+
+    # Ensure x86 numeric `model : 142` does not shadow `model name`
+    x86_cpuinfo = "processor\t: 0\nmodel\t\t: 142\nmodel name\t: Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz\n"
+    assert scan_mod._parse_proc_cpuinfo(x86_cpuinfo) == "Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz"
+    arm_cpuinfo = "Hardware\t: BCM2835\nModel\t\t: Raspberry Pi 5 Model B\n"
+    assert scan_mod._parse_proc_cpuinfo(arm_cpuinfo) == "BCM2835"
+
+    monkeypatch.setattr(scan_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(scan_mod.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(scan_mod.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(scan_mod, "_detect_cpu", lambda _s: ("AMD Ryzen 7 7800X3D", 16, 8))
+    monkeypatch.setattr(scan_mod, "_detect_ram", lambda _s: (64.0, 52.3, []))
+    monkeypatch.setattr(
+        scan_mod,
+        "_run_cmd",
+        lambda args, **_kw: "NVIDIA GeForce RTX 4070 SUPER, 12282\n"
+        if args[0] == "nvidia-smi"
+        else None,
+    )
+
+    hw = scan_hardware()
+    assert isinstance(hw, DetectedHardware)
+    assert hw.os_name == "Linux"
+    assert hw.cpu_name == "AMD Ryzen 7 7800X3D"
+    assert hw.recommended_threads == 8
+    assert hw.ram_total_gb == 64.0
+    assert hw.gpu_vendor == "nvidia"
+    assert hw.vram_gb == pytest.approx(12.0, abs=0.1)
+    assert hw.is_unified_memory is False
+    profile = hw.to_hardware_profile()
+    assert profile.vram_gb == hw.vram_gb
+    assert profile.ram_gb == 64.0
+    assert hw.to_dict()["gpu_vendor"] == "nvidia"
+
+    # Multi-GPU parsing
+    multi = scan_mod._parse_nvidia_smi_output(
+        "NVIDIA GeForce RTX 3090, 24576\nNVIDIA GeForce RTX 3090, 24576\n"
+    )
+    assert multi is not None
+    assert multi[0] == "2x NVIDIA GeForce RTX 3090"
+    assert multi[1] == 48.0
+    assert any("Multi-GPU" in n for n in multi[2])
+
+
+def test_scan_hardware_amd_linux_sysfs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    card_dir = tmp_path / "card0" / "device"
+    card_dir.mkdir(parents=True)
+    (card_dir / "mem_info_vram_total").write_text(str(16 * (1024**3)), encoding="utf-8")
+    (card_dir / "product_name").write_text("AMD Radeon RX 7800 XT\n", encoding="utf-8")
+
+    amd = scan_mod._detect_gpu_amd_linux(drm_root=tmp_path)
+    assert amd is not None
+    assert amd[0] == "AMD Radeon RX 7800 XT"
+    assert amd[1] == 16.0
+
+    monkeypatch.setattr(scan_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(scan_mod.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(scan_mod, "_detect_cpu", lambda _s: ("AMD Ryzen 9 7900X", 24, 12))
+    monkeypatch.setattr(scan_mod, "_detect_ram", lambda _s: (32.0, 24.0, []))
+    monkeypatch.setattr(scan_mod, "_detect_gpu_nvidia", lambda: None)
+    monkeypatch.setattr(scan_mod, "_detect_gpu_amd_linux", lambda: amd)
+
+    hw = scan_hardware()
+    assert hw.gpu_vendor == "amd"
+    assert hw.gpu_name == "AMD Radeon RX 7800 XT"
+    assert hw.vram_gb == 16.0
+
+
+def test_scan_hardware_apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_cmd(args: list[str], **_kw: Any) -> str | None:
+        if args == ["sysctl", "-n", "machdep.cpu.brand_string"]:
+            return "Apple M3 Max"
+        if args == ["sysctl", "-n", "hw.memsize"]:
+            return str(64 * (1024**3))
+        if args == ["vm_stat"]:
+            return (
+                "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                "Pages free:                             1000000.\n"
+                "Pages inactive:                          500000.\n"
+                "Pages speculative:                       100000.\n"
+            )
+        return None
+
+    monkeypatch.setattr(scan_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(scan_mod.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(scan_mod.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(scan_mod, "_run_cmd", fake_cmd)
+
+    hw = scan_hardware()
+    assert hw.os_name == "macOS"
+    assert hw.cpu_name == "Apple M3 Max"
+    assert hw.ram_total_gb == 64.0
+    assert hw.is_unified_memory is True
+    assert hw.gpu_vendor == "apple"
+    assert hw.vram_gb == 48.0  # 75% of 64GB unified memory
+
+
+def test_scan_hardware_windows_global_memory_status_and_cim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeMemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    class _FakeKernel32:
+        def GlobalMemoryStatusEx(self, ptr: Any) -> int:
+            struct_ptr = ctypes.cast(ptr, ctypes.POINTER(_FakeMemoryStatusEx))
+            struct_ptr.contents.ullTotalPhys = 32 * (1024**3)
+            struct_ptr.contents.ullAvailPhys = 22 * (1024**3)
+            return 1
+
+    class _FakeWinDLL:
+        kernel32 = _FakeKernel32()
+
+    monkeypatch.setattr(scan_mod.ctypes, "windll", _FakeWinDLL(), raising=False)
+    win_ram = scan_mod._detect_ram_windows()
+    assert win_ram == (32.0, 22.0)
+
+    def fake_cmd(args: list[str], **_kw: Any) -> str | None:
+        if args[0] == "nvidia-smi":
+            return None
+        if args[0] == "powershell" and "Win32_Processor" in args[-1]:
+            return "Intel Core i7-14700K"
+        if args[0] == "powershell" and "Win32_VideoController" in args[-1]:
+            return json.dumps(
+                [
+                    {"Name": "Microsoft Basic Display Adapter", "AdapterRAM": 0},
+                    {"Name": "AMD Radeon RX 7900 XTX", "AdapterRAM": 4293918720},
+                ]
+            )
+        return None
+
+    monkeypatch.setattr(scan_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(scan_mod.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(scan_mod.os, "cpu_count", lambda: 20)
+    monkeypatch.setattr(scan_mod, "_run_cmd", fake_cmd)
+
+    hw = scan_hardware()
+    assert hw.os_name == "Windows"
+    assert hw.cpu_name == "Intel Core i7-14700K"
+    assert hw.ram_total_gb == 32.0
+    assert hw.ram_available_gb == 22.0
+    assert hw.gpu_vendor == "amd"
+    assert hw.gpu_name == "AMD Radeon RX 7900 XTX"
+    assert any("caps at 4 GB" in note for note in hw.detection_notes)
+
+
+def test_scan_hardware_cpu_only_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(scan_mod.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(scan_mod, "_detect_cpu", lambda _s: ("Intel Core i5-1240P", 12, 6))
+    monkeypatch.setattr(scan_mod, "_detect_ram", lambda _s: (16.0, 11.5, []))
+    monkeypatch.setattr(scan_mod, "_detect_gpu_nvidia", lambda: None)
+    monkeypatch.setattr(scan_mod, "_detect_gpu_amd_linux", lambda: None)
+
+    hw = scan_hardware()
+    assert hw.gpu_vendor == "cpu"
+    assert hw.vram_gb == 0.0
+    assert "CPU only" in hw.gpu_name
+    assert hw.to_hardware_profile().vram_gb == 0.0
+
+
+def test_recommend_models_across_all_hardware_tiers() -> None:
+    # 1. 8GB VRAM + 16GB RAM laptop: 4B-9B dense models are blazing 100% VRAM; 30B+ MoEs too large/tight
+    hw_8gb = custom_hardware(vram_gb=8.0, ram_gb=16.0, cpu_threads=6, gpu_name="RTX 4060 8GB")
+    recs_8 = recommend_models(hw_8gb, n_ctx=16384)
+    by_key_8 = {r.profile.key: r for r in recs_8}
+    assert by_key_8["qwen3.5-9b"].tier == "blazing"
+    assert by_key_8["gemma-4-e4b"].tier == "blazing"
+    assert by_key_8["qwen3-8b"].tier == "blazing"
+    assert by_key_8["qwen3-14b"].tier in ("tight", "too_large")
+    assert recs_8[0].tier == "blazing"
+
+    # 2. 12GB VRAM + 64GB RAM: 14B/9B/8B/4B blazing, 35B/30B/20B MoE fast_moe
+    recs_12 = recommend_models(RTX_4070_SUPER_64GB, n_ctx=16384)
+    by_key_12 = {r.profile.key: r for r in recs_12}
+    assert by_key_12["qwen3-14b"].tier == "blazing"
+    assert by_key_12["qwen3.6-35b-a3b"].tier == "fast_moe"
+    assert by_key_12["qwen3-coder-30b-a3b"].tier == "fast_moe"
+    assert by_key_12["gpt-oss-20b"].tier == "fast_moe"
+    assert by_key_12["qwen3.6-35b-a3b"].to_dict()["launch_command"] == "spitha launch qwen3.6-35b-a3b"
+
+    # 3. 16GB VRAM + 32GB RAM: 20B MoE fits 100% VRAM (blazing), 35B MoE fast_moe with few CPU layers
+    hw_16gb = custom_hardware(vram_gb=16.0, ram_gb=32.0, cpu_threads=8, gpu_name="RTX 4080 16GB")
+    recs_16 = recommend_models(hw_16gb, n_ctx=16384)
+    by_key_16 = {r.profile.key: r for r in recs_16}
+    assert by_key_16["gpt-oss-20b"].tier == "blazing"
+    assert by_key_16["qwen3.6-35b-a3b"].tier == "fast_moe"
+    assert by_key_16["qwen3.6-35b-a3b"].cpu_moe_layers < by_key_12["qwen3.6-35b-a3b"].cpu_moe_layers
+
+    # 4. 24GB VRAM + 64GB RAM: 35B & 30B MoEs fit 100% VRAM (blazing)!
+    hw_24gb = custom_hardware(vram_gb=24.0, ram_gb=64.0, cpu_threads=12, gpu_name="RTX 4090 24GB")
+    recs_24 = recommend_models(hw_24gb, n_ctx=16384)
+    by_key_24 = {r.profile.key: r for r in recs_24}
+    assert by_key_24["qwen3.6-35b-a3b"].tier == "blazing"
+    assert by_key_24["qwen3-coder-30b-a3b"].tier == "blazing"
+    assert recs_24[0].profile.key == "qwen3.6-35b-a3b"
+
+    # 5. CPU-only 16GB RAM: small 4B-9B runnable in CPU RAM, 30B+ MoEs too_large
+    hw_cpu16 = custom_hardware(vram_gb=0.0, ram_gb=16.0, cpu_threads=6)
+    recs_cpu16 = recommend_models(hw_cpu16, n_ctx=16384)
+    by_key_cpu16 = {r.profile.key: r for r in recs_cpu16}
+    assert by_key_cpu16["gemma-4-e4b"].tier == "cpu_only"
+    assert by_key_cpu16["qwen3.5-9b"].tier == "cpu_only"
+    assert by_key_cpu16["qwen3-coder-30b-a3b"].tier == "too_large"
+    assert recs_cpu16[0].tier == "cpu_only"
+
+    # 6. CPU-only 32GB RAM: 35B MoE (~3B active) is cpu_only and ranks ahead of 14B dense!
+    hw_cpu32 = custom_hardware(vram_gb=0.0, ram_gb=32.0, cpu_threads=8)
+    recs_cpu32 = recommend_models(hw_cpu32, n_ctx=16384)
+    by_key_cpu32 = {r.profile.key: r for r in recs_cpu32}
+    assert by_key_cpu32["qwen3.6-35b-a3b"].tier == "cpu_only"
+    keys_cpu32 = [r.profile.key for r in recs_cpu32]
+    assert keys_cpu32.index("qwen3.6-35b-a3b") < keys_cpu32.index("qwen3-14b")
+
 
 
 

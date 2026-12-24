@@ -39,7 +39,7 @@ from spitha.tools.registry import create_default_registry
 from spitha.tools.spill import SpillStore
 from spitha.tuner.benchmark import benchmark_server
 from spitha.tuner.hardware import (
-    RTX_4070_SUPER_64GB,
+    HardwareProfile,
     custom_hardware,
     list_profiles,
     plan_launch,
@@ -55,7 +55,17 @@ from spitha.tuner.launcher import (
     render_powershell_command,
     write_launch_script,
 )
+from spitha.tuner.scan import (
+    DetectedHardware,
+    recommend_models,
+    scan_hardware,
+)
 from spitha.types import StreamEvent, TurnTimings
+from spitha.updater import (
+    check_for_update,
+    detect_install_mode,
+    run_update,
+)
 
 app = typer.Typer(
     name="spitha",
@@ -80,6 +90,44 @@ def _supports_unicode(cons: Console) -> bool:
 
 def _is_interactive_tty() -> bool:
     return bool(sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def _resolve_target_hardware(
+    vram: float | None = None,
+    ram: float | None = None,
+    threads: int | None = None,
+) -> tuple[HardwareProfile, DetectedHardware | None]:
+    """Resolve explicit hardware flags or auto-detect the local machine via `scan_hardware()`."""
+    detected: DetectedHardware | None = None
+    if vram is None or ram is None or threads is None:
+        detected = scan_hardware()
+        base = detected.to_hardware_profile()
+        if vram is None and ram is None and threads is None:
+            return base, detected
+        eff_vram = base.vram_gb if vram is None else float(vram)
+        eff_ram = base.ram_gb if ram is None else float(ram)
+        eff_threads = base.cpu_threads if threads is None else int(threads)
+        gpu_label = base.gpu_name if vram is None else (f"Custom GPU ({eff_vram:g}GB)" if eff_vram > 0 else "CPU only")
+        return (
+            custom_hardware(
+                vram_gb=eff_vram,
+                ram_gb=eff_ram,
+                cpu_threads=eff_threads,
+                gpu_name=gpu_label,
+            ),
+            detected,
+        )
+
+    gpu_label = f"Custom GPU ({vram:g}GB)" if vram > 0 else "CPU only"
+    return (
+        custom_hardware(
+            vram_gb=float(vram),
+            ram_gb=float(ram),
+            cpu_threads=int(threads),
+            gpu_name=gpu_label,
+        ),
+        None,
+    )
 
 
 def _load_runtime_config(
@@ -385,25 +433,182 @@ def ask(
 
 
 # ---------------------------------------------------------------------------
+# spitha scan
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def scan(
+    ctx: Annotated[int, typer.Option("--ctx", help="Target context window for fit estimates.")] = 16384,
+    kv: Annotated[str, typer.Option("--kv", help="KV cache quantization (q8_0, q4_0, f16).")] = "q8_0",
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON output.")] = False,
+) -> None:
+    """Scan local CPU, RAM & GPU hardware and recommend best-fit local LLM models."""
+    detected = scan_hardware()
+    hw_profile = detected.to_hardware_profile()
+    recs = recommend_models(hw_profile, n_ctx=ctx, kv_quant=kv)
+
+    if json_output:
+        payload = {
+            "hardware": detected.to_dict(),
+            "n_ctx": ctx,
+            "kv_quant": kv,
+            "recommendations": [r.to_dict() for r in recs],
+        }
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    # Hardware Summary Card
+    if detected.is_unified_memory:
+        gpu_desc = f"{detected.gpu_name} ({detected.vram_gb:.1f} GB unified GPU budget)"
+    elif detected.vram_gb > 0:
+        gpu_desc = f"{detected.gpu_name} ({detected.vram_gb:.1f} GB VRAM)"
+    else:
+        gpu_desc = f"{detected.gpu_name} (CPU-only mode)"
+
+    hw_lines = [
+        f"[cyan]OS:[/cyan]   {escape(detected.os_name)}",
+        f"[cyan]CPU:[/cyan]  {escape(detected.cpu_name)} ({detected.cpu_cores} cores -> recommended -t {detected.recommended_threads})",
+        f"[cyan]RAM:[/cyan]  {detected.ram_total_gb:.1f} GB total ({detected.ram_available_gb:.1f} GB available)",
+        f"[cyan]GPU:[/cyan]  {escape(gpu_desc)}",
+    ]
+    if detected.detection_notes:
+        hw_lines.append(f"[dim]Note: {escape('; '.join(detected.detection_notes))}[/dim]")
+    console.print(Panel("\n".join(hw_lines), title="Hardware Summary", border_style="cyan", padding=(0, 1)))
+
+    tier_styles = {
+        "blazing": "bold green",
+        "fast_moe": "bold cyan",
+        "cpu_only": "blue",
+        "tight": "yellow",
+        "too_large": "dim red",
+    }
+
+    table = Table(
+        title=f"Models Your PC Can Run ({ctx:,} ctx, {kv} KV)",
+        pad_edge=False,
+    )
+    table.add_column("Fit", no_wrap=True)
+    table.add_column("Model", style="bold white", no_wrap=True)
+    table.add_column("Quant / Size", style="magenta", no_wrap=True)
+    table.add_column("Offload Strategy", style="green", overflow="fold")
+    table.add_column("Launch", style="yellow", overflow="fold")
+
+    for rec in recs:
+        plan = rec.launch_plan
+        fit_style = tier_styles.get(rec.tier, "white")
+        fit_cell = f"[{fit_style}]{escape(rec.fit_label)}[/{fit_style}]"
+        qsize = f"{rec.profile.default_quant} {rec.profile.file_size_gb:.1f}G"
+        if plan.n_gpu_layers == 0:
+            strat = "CPU (-ngl 0)"
+        elif rec.profile.is_moe:
+            if plan.use_override_tensor:
+                strat = f'-ot "{plan.override_tensor_expr}"'
+            elif plan.n_cpu_moe > 0:
+                strat = f"--n-cpu-moe {plan.n_cpu_moe}"
+            else:
+                strat = "100% VRAM"
+        else:
+            strat = "100% VRAM" if plan.n_gpu_layers == 99 else f"-ngl {plan.n_gpu_layers}"
+        table.add_row(fit_cell, rec.profile.key, qsize, strat, f"spitha launch {rec.profile.key}")
+
+    console.print(table)
+    console.print(
+        "\n[dim]Want brand-new releases? Run [bold]spitha discover --new --moe[/bold] "
+        "to browse day-0 Hugging Face GGUF models.[/dim]"
+    )
+
+
+# ---------------------------------------------------------------------------
+# spitha update
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def update(
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Check for updates on GitHub without modifying anything."),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="Override dirty git tree safety check in editable installs."),
+    ] = False,
+) -> None:
+    """Safely update Spitha while preserving your config and SQLite memory database."""
+    install = detect_install_mode()
+    check_res = asyncio.run(check_for_update(install))
+
+    table = Table(title="Spitha Update", show_header=False)
+    table.add_column("Item", style="cyan", no_wrap=True)
+    table.add_column("Value", style="bold white")
+    table.add_row("Install Mode", install.mode)
+    if install.repo_root is not None:
+        table.add_row("Repository", str(install.repo_root))
+    cur_commit = install.current_commit[:10] if install.current_commit else "unknown"
+    table.add_row("Current Version", f"{install.current_version} ({cur_commit})")
+    if check_res.remote_commit:
+        remote_short = check_res.remote_commit[:10]
+        msg_suffix = f" — {check_res.remote_message}" if check_res.remote_message else ""
+        table.add_row("Latest on main", f"{remote_short}{msg_suffix}")
+    elif check_res.error:
+        table.add_row("Remote Check", f"[yellow]{escape(check_res.error)}[/yellow]")
+    table.add_row("User Config (preserved)", f"{install.config_path} (untouched)")
+    table.add_row("Memory DB (preserved)", f"{install.memory_db_path} (untouched)")
+    console.print(table)
+
+    if check:
+        if check_res.update_available is True:
+            console.print("[bold yellow]Update available.[/bold yellow] Run [bold]spitha update[/bold] to upgrade.")
+        elif check_res.update_available is False:
+            console.print("[bold green]Already up to date.[/bold green]")
+        else:
+            console.print("[dim]Could not confirm whether a newer commit is available.[/dim]")
+        return
+
+    res = run_update(install, force=force)
+    if not res.success:
+        err_console.print(f"[bold red]Update failed:[/bold red] {escape(res.message)}")
+        raise typer.Exit(code=1)
+
+    commit_note = ""
+    if res.previous_commit and res.new_commit and res.previous_commit != res.new_commit:
+        commit_note = f" ({res.previous_commit[:10]} -> {res.new_commit[:10]})"
+    console.print(
+        Panel(
+            f"[bold green]{escape(res.message)}{escape(commit_note)}[/bold green]\n"
+            f"[dim]Your config ({escape(str(install.config_path))}) and SQLite memory "
+            f"({escape(str(install.memory_db_path))}) were not modified.[/dim]",
+            title="Update Complete",
+            border_style="green",
+            padding=(0, 1),
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
 # spitha profiles
 # ---------------------------------------------------------------------------
 
 
 @app.command()
 def profiles(
-    vram: float = typer.Option(12.0, "--vram", help="GPU VRAM in GB (default RTX 4070 SUPER 12GB)."),
-    ram: float = typer.Option(64.0, "--ram", help="System RAM in GB (default 64GB DDR5)."),
-    ctx: int = typer.Option(16384, "--ctx", help="Context window for VRAM estimate."),
-    kv: str = typer.Option("q8_0", "--kv", help="KV cache quantization (q8_0, q4_0, f16)."),
+    vram: Annotated[
+        float | None,
+        typer.Option("--vram", help="GPU VRAM in GB (defaults to auto-detected local GPU)."),
+    ] = None,
+    ram: Annotated[
+        float | None,
+        typer.Option("--ram", help="System RAM in GB (defaults to auto-detected local RAM)."),
+    ] = None,
+    ctx: Annotated[int, typer.Option("--ctx", help="Context window for VRAM/RAM estimate.")] = 16384,
+    kv: Annotated[str, typer.Option("--kv", help="KV cache quantization (q8_0, q4_0, f16).")] = "q8_0",
 ) -> None:
-    """List built-in 30B MoE and dense model profiles tuned for 12GB VRAM + 64GB RAM."""
-    hw = (
-        RTX_4070_SUPER_64GB
-        if (vram == 12.0 and ram == 64.0)
-        else custom_hardware(vram_gb=vram, ram_gb=ram)
-    )
+    """List built-in dense and MoE model profiles sized for your hardware."""
+    hw, _ = _resolve_target_hardware(vram=vram, ram=ram, threads=None)
+    vram_label = f"{hw.vram_gb:.0f}GB VRAM" if hw.vram_gb > 0 else "CPU-only"
     table = Table(
-        title=f"Spitha Profiles ({hw.vram_gb:.0f}GB VRAM + {hw.ram_gb:.0f}GB RAM @ {ctx:,} ctx)",
+        title=f"Spitha Profiles ({vram_label} + {hw.ram_gb:.0f}GB RAM @ {ctx:,} ctx)",
         pad_edge=False,
     )
     table.add_column("Profile", style="bold cyan", no_wrap=True)
@@ -420,7 +625,9 @@ def profiles(
             else f"Dense {prof.total_params_b:.0f}B"
         )
         qsize = f"{prof.default_quant} {prof.file_size_gb:.1f}G"
-        if prof.is_moe:
+        if plan.n_gpu_layers == 0:
+            strat = "CPU (-ngl 0)"
+        elif prof.is_moe:
             if plan.use_override_tensor:
                 strat = f'-ot "{plan.override_tensor_expr}"'
             elif plan.n_cpu_moe > 0:
@@ -439,7 +646,7 @@ def profiles(
     console.print(table)
     console.print(
         "\n[dim]Run [bold]spitha launch <profile_or_gguf> --write-script ps1|sh[/bold] "
-        "to generate a Gaming PC llama-server script.[/dim]"
+        "to generate a ready-to-run llama-server script.[/dim]"
     )
 
 
@@ -452,7 +659,7 @@ def profiles(
 def discover(
     query: Annotated[
         str,
-        typer.Argument(help="Optional search query (e.g. 'qwen3.5', 'coder', 'nemotron')."),
+        typer.Argument(help="Optional search query (e.g. 'qwen3.6', 'coder', 'nemotron')."),
     ] = "",
     new: Annotated[
         bool,
@@ -475,20 +682,16 @@ def discover(
         typer.Option("--limit", "-n", min=1, max=50, help="Maximum repositories to show."),
     ] = 10,
     vram: Annotated[
-        float,
-        typer.Option("--vram", help="GPU VRAM in GB (default RTX 4070 SUPER 12GB)."),
-    ] = 12.0,
+        float | None,
+        typer.Option("--vram", help="GPU VRAM in GB (defaults to auto-detected local GPU)."),
+    ] = None,
     ram: Annotated[
-        float,
-        typer.Option("--ram", help="System RAM in GB (default 64GB DDR5)."),
-    ] = 64.0,
+        float | None,
+        typer.Option("--ram", help="System RAM in GB (defaults to auto-detected local RAM)."),
+    ] = None,
 ) -> None:
-    """Discover new & trending Hugging Face GGUF models that fit your Gaming PC."""
-    hw = (
-        RTX_4070_SUPER_64GB
-        if (vram == 12.0 and ram == 64.0)
-        else custom_hardware(vram_gb=vram, ram_gb=ram)
-    )
+    """Discover new & trending Hugging Face GGUF models that fit your machine."""
+    hw, _ = _resolve_target_hardware(vram=vram, ram=ram, threads=None)
     if new:
         sort_mode = "lastModified"
         sort_label = "newest"
@@ -523,9 +726,10 @@ def discover(
         filter_parts.append("MoE only")
     if query.strip():
         filter_parts.append(f"query={query.strip()!r}")
+    vram_label = f"{hw.vram_gb:.0f}GB VRAM" if hw.vram_gb > 0 else "CPU-only"
     title = (
         f"Hugging Face GGUF Discovery ({', '.join(filter_parts)} | "
-        f"{hw.vram_gb:.0f}GB VRAM + {hw.ram_gb:.0f}GB RAM)"
+        f"{vram_label} + {hw.ram_gb:.0f}GB RAM)"
     )
 
     table = Table(title=title, pad_edge=False)
@@ -546,7 +750,7 @@ def discover(
     top = candidates[0]
     console.print(
         f"\n[dim]Quick start:[/dim] [bold]spitha launch hf:{escape(top.repo_id)} "
-        "--write-script ps1[/bold]"
+        "--write-script sh[/bold]"
     )
 
 
@@ -574,34 +778,47 @@ def launch(
             help="Explicit quantization when launching a Hugging Face repo (e.g. UD-Q4_K_XL, IQ4_XS).",
         ),
     ] = None,
-    ctx: int = typer.Option(16384, "--ctx", help="Context window size (-c)."),
-    kv: str = typer.Option("q8_0", "--kv", help="KV cache quantization (-ctk/-ctv): q8_0, q4_0, f16."),
-    vram: float = typer.Option(12.0, "--vram", help="GPU VRAM in GB."),
-    ram: float = typer.Option(64.0, "--ram", help="System RAM in GB."),
-    threads: int = typer.Option(8, "--threads", help="CPU threads (-t) for MoE offload."),
-    host: str = typer.Option("0.0.0.0", "--host", help="Server bind address (0.0.0.0 for LAN/Tailscale)."),
-    port: int = typer.Option(8080, "--port", help="Server listen port."),
-    write_script: str | None = typer.Option(
-        None,
-        "--write-script",
-        help="Write a standalone launcher script: 'ps1' (Windows) or 'sh' (Linux).",
-    ),
+    ctx: Annotated[int, typer.Option("--ctx", help="Context window size (-c).")] = 16384,
+    kv: Annotated[str, typer.Option("--kv", help="KV cache quantization (-ctk/-ctv): q8_0, q4_0, f16.")] = "q8_0",
+    vram: Annotated[
+        float | None,
+        typer.Option("--vram", help="GPU VRAM in GB (auto-detected if omitted; pass 0 for CPU-only)."),
+    ] = None,
+    ram: Annotated[
+        float | None,
+        typer.Option("--ram", help="System RAM in GB (auto-detected if omitted)."),
+    ] = None,
+    threads: Annotated[
+        int | None,
+        typer.Option("--threads", help="CPU threads (-t) (auto-detected if omitted)."),
+    ] = None,
+    host: Annotated[str, typer.Option("--host", help="Server bind address (0.0.0.0 for LAN/Tailscale).")] = "0.0.0.0",
+    port: Annotated[int, typer.Option("--port", help="Server listen port.")] = 8080,
+    write_script: Annotated[
+        str | None,
+        typer.Option(
+            "--write-script",
+            help="Write a standalone launcher script: 'ps1' (Windows) or 'sh' (Linux/macOS).",
+        ),
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option("--output", "-o", help="Custom output path for --write-script."),
     ] = None,
-    override_all_experts: bool = typer.Option(
-        False,
-        "--override-all-experts",
-        help='Force -ot ".ffn_.*_exps.=CPU" (offload all routed MoE experts to RAM).',
-    ),
+    override_all_experts: Annotated[
+        bool,
+        typer.Option(
+            "--override-all-experts",
+            help='Force -ot ".ffn_.*_exps.=CPU" (offload all routed MoE experts to RAM).',
+        ),
+    ] = False,
 ) -> None:
-    """Compute RTX 4070 SUPER 12GB + 64GB RAM budget and llama-server launch command."""
-    hw = (
-        RTX_4070_SUPER_64GB
-        if (vram == 12.0 and ram == 64.0 and threads == 8)
-        else custom_hardware(vram_gb=vram, ram_gb=ram, cpu_threads=threads)
-    )
+    """Compute hardware VRAM/RAM budget and optimal llama-server launch command."""
+    try:
+        hw, _ = _resolve_target_hardware(vram=vram, ram=ram, threads=threads)
+    except ValueError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     hf_rec: HFLaunchRecommendation | None = None
     try:
@@ -672,33 +889,43 @@ def launch(
     table.add_column("Allocation", style="bold white")
     table.add_column("Notes", style="dim")
 
-    table.add_row("Target Hardware", f"{hw.gpu_name}", f"{hw.vram_gb:.0f}GB VRAM + {hw.ram_gb:.0f}GB RAM ({hw.cpu_threads} threads)")
+    hw_notes = (
+        f"{hw.vram_gb:.1f}GB VRAM + {hw.ram_gb:.1f}GB RAM ({hw.cpu_threads} threads)"
+        if hw.vram_gb > 0
+        else f"CPU-only + {hw.ram_gb:.1f}GB RAM ({hw.cpu_threads} threads)"
+    )
+    table.add_row("Target Hardware", f"{hw.gpu_name}", hw_notes)
     if plan.hf_spec:
         table.add_row("Hugging Face Spec", f"-hf {plan.hf_spec}", "Auto-fetched & cached by llama-server")
-    table.add_row("Model Weights (Non-Expert / Base)", f"{plan.non_expert_vram_gb:.2f} GB VRAM", "Embeddings, attention, shared layers")
-    if plan.is_moe:
-        if plan.use_override_tensor:
-            moe_detail = f'-ot "{plan.override_tensor_expr}" (all {plan.total_moe_layers} MoE layers on CPU)'
-        else:
-            moe_detail = (
-                f"{plan.gpu_moe_layers}/{plan.total_moe_layers} MoE layers in VRAM, "
-                f"--n-cpu-moe {plan.n_cpu_moe} in DDR5"
-            )
-        table.add_row("Routed MoE Experts (GPU)", f"{plan.expert_vram_gb:.2f} GB VRAM", moe_detail)
-    table.add_row(f"KV Cache ({plan.kv_quant} @ {plan.n_ctx:,} ctx)", f"{plan.estimated_kv_cache_gb:.2f} GB VRAM", "-fa on -np 1 --cache-reuse 256")
-    table.add_row("CUDA Compute Buffer", f"{plan.compute_buffer_gb:.2f} GB VRAM", "Activation & graph scratchpad")
+    if plan.n_gpu_layers == 0:
+        table.add_row("Inference Mode", "CPU-only (-ngl 0)", "All weights & KV cache in host RAM")
+    else:
+        table.add_row("Model Weights (Non-Expert / Base)", f"{plan.non_expert_vram_gb:.2f} GB VRAM", "Embeddings, attention, shared layers")
+        if plan.is_moe:
+            if plan.use_override_tensor:
+                moe_detail = f'-ot "{plan.override_tensor_expr}" (all {plan.total_moe_layers} MoE layers on CPU)'
+            else:
+                moe_detail = (
+                    f"{plan.gpu_moe_layers}/{plan.total_moe_layers} MoE layers in VRAM, "
+                    f"--n-cpu-moe {plan.n_cpu_moe} in RAM"
+                )
+            table.add_row("Routed MoE Experts (GPU)", f"{plan.expert_vram_gb:.2f} GB VRAM", moe_detail)
+        kv_notes = "-fa on -np 1 --cache-reuse 256" if plan.flash_attn else "-np 1 --cache-reuse 256"
+        table.add_row(f"KV Cache ({plan.kv_quant} @ {plan.n_ctx:,} ctx)", f"{plan.estimated_kv_cache_gb:.2f} GB VRAM", kv_notes)
+        table.add_row("GPU Compute Buffer", f"{plan.compute_buffer_gb:.2f} GB VRAM", "Activation & graph scratchpad")
 
-    vram_color = "bold green" if plan.fits_vram else "bold red"
-    table.add_row(
-        "Total Estimated VRAM",
-        f"[{vram_color}]{plan.estimated_vram_gb:.2f} / {hw.vram_gb:.1f} GB[/{vram_color}]",
-        f"Headroom: {plan.vram_headroom_gb:+.2f} GB",
-    )
+        vram_color = "bold green" if plan.fits_vram else "bold red"
+        table.add_row(
+            "Total Estimated VRAM",
+            f"[{vram_color}]{plan.estimated_vram_gb:.2f} / {hw.vram_gb:.1f} GB[/{vram_color}]",
+            f"Headroom: {plan.vram_headroom_gb:+.2f} GB",
+        )
     ram_color = "bold green" if plan.fits_ram else "bold red"
+    ram_note = "Model weights + KV cache + overhead" if plan.n_gpu_layers == 0 else "Offloaded weights + runtime overhead"
     table.add_row(
         "Total Estimated Host RAM",
         f"[{ram_color}]{plan.estimated_ram_gb:.2f} / {hw.ram_gb:.1f} GB[/{ram_color}]",
-        "Offloaded MoE experts + runtime overhead",
+        ram_note,
     )
     console.print(table)
 
@@ -713,7 +940,7 @@ def launch(
     ps_cmd = render_powershell_command(plan)
     sh_cmd = render_bash_command(plan)
     console.print(Panel(ps_cmd, title="Windows PowerShell Command", border_style="blue"))
-    console.print(Panel(sh_cmd, title="Linux Bash Command", border_style="green"))
+    console.print(Panel(sh_cmd, title="Linux / macOS Bash Command", border_style="green"))
 
     if write_script is not None:
         kind = write_script.strip().lower().lstrip(".")
@@ -826,7 +1053,7 @@ def doctor(
     url: Annotated[str | None, typer.Option("--url", help="llama-server / OpenAI API base URL.")] = None,
     config: Annotated[Path | None, typer.Option("--config", help="Path to spitha.toml config file.")] = None,
 ) -> None:
-    """Check Gaming PC llama-server health, latency, context window, and slot config."""
+    """Check llama-server health, latency, context window, and slot config."""
     try:
         cfg = _load_runtime_config(config_path=config, url=url)
     except FileNotFoundError as exc:
