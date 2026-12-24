@@ -53,19 +53,22 @@ def custom_hardware(
     gpu_name: str = "Custom GPU",
     name: str = "custom",
 ) -> HardwareProfile:
-    """Create a validated custom HardwareProfile."""
-    if vram_gb <= 0:
-        raise ValueError(f"vram_gb must be positive, got {vram_gb}")
+    """Create a validated custom HardwareProfile (vram_gb=0 for CPU-only machines)."""
+    if vram_gb < 0:
+        raise ValueError(f"vram_gb must be >= 0, got {vram_gb}")
     if ram_gb <= 0:
         raise ValueError(f"ram_gb must be positive, got {ram_gb}")
     if cpu_threads <= 0:
         raise ValueError(f"cpu_threads must be positive, got {cpu_threads}")
+    resolved_gpu = gpu_name
+    if vram_gb == 0 and gpu_name == "Custom GPU":
+        resolved_gpu = "CPU only (no discrete GPU)"
     return HardwareProfile(
         name=name,
         vram_gb=float(vram_gb),
         ram_gb=float(ram_gb),
         cpu_threads=int(cpu_threads),
-        gpu_name=gpu_name,
+        gpu_name=resolved_gpu,
     )
 
 
@@ -112,6 +115,38 @@ class ModelProfile:
 
 
 MODEL_PROFILES: dict[str, ModelProfile] = {
+    "qwen3.6-35b-a3b": ModelProfile(
+        key="qwen3.6-35b-a3b",
+        display_name="Qwen3.6-35B-A3B (Hybrid MoE)",
+        architecture="qwen35moe",
+        is_moe=True,
+        total_params_b=35.0,
+        active_params_b=3.0,
+        num_layers=40,
+        num_experts=256,
+        num_active_experts=8,
+        kv_heads=4,
+        head_dim=128,
+        default_quant="UD-IQ4_XS",
+        file_size_gb=16.5,
+        non_expert_gb=2.3,
+        expert_total_gb=14.2,
+        moe_layers=40,
+        hf_repo="unsloth/Qwen3.6-35B-A3B-GGUF",
+        default_filename="Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+        recommended_ctx=32768,
+        notes=(
+            "Latest 35B hybrid SSM+Attention MoE (~3B active). Only 10 attention layers keep "
+            "32k KV cache tiny (~0.3GB). 100% VRAM on 24GB GPUs; blazing MoE hybrid on 12-16GB VRAM."
+        ),
+        quant_sizes_gb={
+            "UD-IQ4_XS": 16.5,
+            "MXFP4_MOE": 20.2,
+            "UD-Q4_K_XL": 21.4,
+            "Q8_0": 36.0,
+        },
+        attention_layers=10,
+    ),
     "qwen3-30b-a3b": ModelProfile(
         key="qwen3-30b-a3b",
         display_name="Qwen3-30B-A3B (MoE)",
@@ -133,8 +168,8 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         default_filename="Qwen3-30B-A3B-Q4_K_M.gguf",
         recommended_ctx=16384,
         notes=(
-            "Top general-purpose 30B MoE (~3.3B active). Use Q4_K_M (~18.5GB) or "
-            "IQ4_XS (~16.5GB) to keep ~21-26 MoE expert layers in 12GB VRAM."
+            "Top general-purpose 30B MoE (~3.3B active). Fits 100% VRAM on 24GB GPUs or runs "
+            "fast via MoE expert offload on 12-16GB VRAM + 32GB+ RAM."
         ),
         quant_sizes_gb={"Q4_K_M": 18.5, "IQ4_XS": 16.5, "Q4_K_S": 17.5, "Q3_K_M": 14.8},
     ),
@@ -159,8 +194,8 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         default_filename="Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
         recommended_ctx=32768,
         notes=(
-            "Best coding & tool-calling 30B MoE for RTX 4070 SUPER 12GB + 64GB DDR5. "
-            "Tiny 4-KV-head GQA keeps 16k-32k context under 1.6GB with q8_0 KV."
+            "Best coding & tool-calling 30B MoE. Tiny 4-KV-head GQA keeps 16k-32k context "
+            "under 1.6GB with q8_0 KV; excels on 12-24GB VRAM systems."
         ),
         quant_sizes_gb={"Q4_K_M": 18.5, "IQ4_XS": 16.5, "Q4_K_S": 17.5, "Q3_K_M": 14.8},
     ),
@@ -186,7 +221,7 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         recommended_ctx=16384,
         notes=(
             "Ultra-fast 20B MoE (~3.6B active) in native MXFP4 (~12.5GB). "
-            "Nearly fits in 12GB VRAM — only a handful of expert layers spill to DDR5."
+            "100% VRAM on 16GB+ GPUs; only a handful of expert layers spill to RAM on 12GB GPUs."
         ),
         quant_sizes_gb={"MXFP4": 12.5, "Q4_K_M": 12.8, "Q4_K_S": 12.1},
     ),
@@ -218,7 +253,7 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
     ),
     "qwen3-14b": ModelProfile(
         key="qwen3-14b",
-        display_name="Qwen3-14B (Dense, 100% VRAM)",
+        display_name="Qwen3-14B (Dense)",
         architecture="qwen3",
         is_moe=False,
         total_params_b=14.8,
@@ -237,14 +272,41 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         default_filename="Qwen3-14B-Q4_K_M.gguf",
         recommended_ctx=16384,
         notes=(
-            "Strongest dense model that fits 100% inside 12GB VRAM with Q4_K_M + q8_0 KV. "
+            "Strongest dense model that fits 100% inside 12GB+ VRAM with Q4_K_M + q8_0 KV. "
             "Zero CPU offload needed."
         ),
         quant_sizes_gb={"Q4_K_M": 9.0, "IQ4_XS": 8.1},
     ),
+    "qwen3.5-9b": ModelProfile(
+        key="qwen3.5-9b",
+        display_name="Qwen3.5-9B (Hybrid Dense)",
+        architecture="qwen35",
+        is_moe=False,
+        total_params_b=9.0,
+        active_params_b=9.0,
+        num_layers=36,
+        num_experts=0,
+        num_active_experts=0,
+        kv_heads=4,
+        head_dim=128,
+        default_quant="Q4_K_M",
+        file_size_gb=5.6,
+        non_expert_gb=5.6,
+        expert_total_gb=0.0,
+        moe_layers=0,
+        hf_repo="unsloth/Qwen3.5-9B-GGUF",
+        default_filename="Qwen3.5-9B-Q4_K_M.gguf",
+        recommended_ctx=32768,
+        notes=(
+            "Modern 9B hybrid-attention dense model (~5.6GB Q4_K_M). Fits 100% in 8GB+ VRAM "
+            "with massive context headroom."
+        ),
+        quant_sizes_gb={"Q4_K_M": 5.6, "Q6_K": 7.4, "Q8_0": 9.5},
+        attention_layers=9,
+    ),
     "glm-4-9b": ModelProfile(
         key="glm-4-9b",
-        display_name="GLM-4-9B-0414 (Dense, 100% VRAM)",
+        display_name="GLM-4-9B-0414 (Dense)",
         architecture="glm4",
         is_moe=False,
         total_params_b=9.4,
@@ -263,13 +325,13 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         default_filename="GLM-4-9B-0414-Q4_K_M.gguf",
         recommended_ctx=32768,
         notes=(
-            "Fast 9B dense model with only 2 KV heads — 100% VRAM with huge 32k+ context headroom."
+            "Fast 9B dense model with only 2 KV heads — 100% VRAM on 8GB+ GPUs with huge 32k+ context headroom."
         ),
         quant_sizes_gb={"Q4_K_M": 5.8, "Q6_K": 7.6},
     ),
     "qwen3-8b": ModelProfile(
         key="qwen3-8b",
-        display_name="Qwen3-8B (Dense, 100% VRAM)",
+        display_name="Qwen3-8B (Dense)",
         architecture="qwen3",
         is_moe=False,
         total_params_b=8.2,
@@ -288,9 +350,34 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         default_filename="Qwen3-8B-Q4_K_M.gguf",
         recommended_ctx=32768,
         notes=(
-            "Blazing-fast 8B dense model (~100+ tok/s on RTX 4070 SUPER) with 5GB VRAM headroom."
+            "Blazing-fast 8B dense model that fits 100% in 8GB+ VRAM with plenty of context headroom."
         ),
         quant_sizes_gb={"Q4_K_M": 5.0, "Q6_K": 6.7, "Q8_0": 8.7},
+    ),
+    "gemma-4-e4b": ModelProfile(
+        key="gemma-4-e4b",
+        display_name="Gemma-4-E4B (Compact)",
+        architecture="gemma4",
+        is_moe=False,
+        total_params_b=4.5,
+        active_params_b=4.5,
+        num_layers=34,
+        num_experts=0,
+        num_active_experts=0,
+        kv_heads=4,
+        head_dim=256,
+        default_quant="Q4_K_M",
+        file_size_gb=4.5,
+        non_expert_gb=4.5,
+        expert_total_gb=0.0,
+        moe_layers=0,
+        hf_repo="unsloth/gemma-4-E4B-it-GGUF",
+        default_filename="gemma-4-E4B-it-Q4_K_M.gguf",
+        recommended_ctx=16384,
+        notes=(
+            "Compact, snappy ~4.5GB model ideal for 6-8GB laptops and CPU-only 16GB machines."
+        ),
+        quant_sizes_gb={"Q4_K_M": 4.5, "Q6_K": 5.8, "Q8_0": 7.2},
     ),
 }
 
@@ -465,90 +552,117 @@ def plan_launch(
         n_parallel=1,
     )
 
-    usable_vram_gb = max(0.0, hardware.vram_gb - safety_margin_gb)
     warnings: list[str] = []
+    is_cpu_only = hardware.vram_gb <= 0.0
 
-    n_gpu_layers = 99
+    n_gpu_layers = 0 if is_cpu_only else 99
     n_cpu_moe = 0
     total_moe_layers = profile.moe_layers if profile.is_moe else 0
     gpu_moe_layers = 0
     use_override_tensor = False
     override_tensor_expr: str | None = None
-    non_expert_vram_gb = profile.non_expert_gb
+    flash_attn = not is_cpu_only
+    non_expert_vram_gb = 0.0 if is_cpu_only else profile.non_expert_gb
     expert_vram_gb = 0.0
+    effective_compute_vram_gb = 0.0 if is_cpu_only else compute_buffer_gb
 
-    if profile.is_moe and total_moe_layers > 0:
-        fixed_vram_gb = profile.non_expert_gb + kv_gb + compute_buffer_gb
-        remaining_for_experts_gb = usable_vram_gb - fixed_vram_gb
-        per_layer_gb = profile.expert_gb_per_layer
-
-        if override_all_experts or remaining_for_experts_gb < per_layer_gb:
-            # Keep attention, shared experts, embeddings, output head, and KV cache in VRAM;
-            # offload all routed MoE experts to DDR5 via tensor override.
-            use_override_tensor = True
-            override_tensor_expr = OVERRIDE_ALL_EXPERTS_EXPR
-            gpu_moe_layers = 0
-            n_cpu_moe = total_moe_layers
-            expert_vram_gb = 0.0
-            estimated_vram_gb = fixed_vram_gb
-            estimated_ram_gb = profile.expert_total_gb + DEFAULT_RAM_OVERHEAD_GB
-            if not override_all_experts and remaining_for_experts_gb < per_layer_gb:
-                warnings.append(
-                    f"Tight VRAM at n_ctx={n_ctx} ({kv_quant_norm} KV): switched to "
-                    f'-ot "{OVERRIDE_ALL_EXPERTS_EXPR}" to keep attention & KV cache safely in VRAM.'
-                )
-        else:
-            gpu_moe_layers = min(total_moe_layers, int(remaining_for_experts_gb // per_layer_gb))
-            n_cpu_moe = total_moe_layers - gpu_moe_layers
-            expert_vram_gb = gpu_moe_layers * per_layer_gb
-            estimated_vram_gb = fixed_vram_gb + expert_vram_gb
-            offloaded_gb = n_cpu_moe * per_layer_gb
-            estimated_ram_gb = offloaded_gb + DEFAULT_RAM_OVERHEAD_GB
-    else:
-        # Dense model: aim for 100% VRAM residency; fall back to partial -ngl if larger than VRAM.
-        total_dense_vram = profile.file_size_gb + kv_gb + compute_buffer_gb
-        if total_dense_vram <= usable_vram_gb:
-            n_gpu_layers = 99
-            non_expert_vram_gb = profile.file_size_gb
-            estimated_vram_gb = total_dense_vram
-            estimated_ram_gb = DEFAULT_RAM_OVERHEAD_GB
-        else:
-            # Reserve ~12% for embeddings/output head and split remaining transformer blocks.
-            embed_gb = min(1.5, profile.file_size_gb * 0.12)
-            layer_weights_gb = max(0.0, profile.file_size_gb - embed_gb)
-            per_layer_gb = layer_weights_gb / max(1, profile.num_layers)
-            avail_for_layers = usable_vram_gb - kv_gb - compute_buffer_gb - embed_gb
-            fit_layers = max(0, min(profile.num_layers, int(avail_for_layers // per_layer_gb)))
-            n_gpu_layers = fit_layers
-            non_expert_vram_gb = embed_gb + fit_layers * per_layer_gb
-            estimated_vram_gb = non_expert_vram_gb + kv_gb + compute_buffer_gb
-            offloaded_layers = profile.num_layers - fit_layers
-            estimated_ram_gb = offloaded_layers * per_layer_gb + DEFAULT_RAM_OVERHEAD_GB
+    if is_cpu_only:
+        # CPU-only mode: all weights + KV cache + compute buffers reside in system RAM.
+        # Avoid GPU-only flags (--n-cpu-moe, -fa on) and report 0.0 VRAM with zero negative headroom.
+        cpu_kv_gb = estimate_kv_cache_gb(
+            num_layers=profile.kv_cache_layers,
+            kv_heads=profile.kv_heads,
+            head_dim=profile.head_dim,
+            n_ctx=n_ctx,
+            kv_quant="f16",
+            n_parallel=1,
+        )
+        kv_gb = cpu_kv_gb
+        kv_quant_norm = "f16"
+        estimated_vram_gb = 0.0
+        estimated_ram_gb = profile.file_size_gb + kv_gb + DEFAULT_RAM_OVERHEAD_GB + 0.5
+        vram_headroom_gb = 0.0
+        fits_vram = True
+        fits_ram = estimated_ram_gb <= hardware.ram_gb
+        if not fits_ram:
             warnings.append(
-                f"Dense model ({profile.file_size_gb:.1f} GB) exceeds {hardware.vram_gb:.1f} GB VRAM; "
-                f"splitting {fit_layers}/{profile.num_layers} layers across PCIe will reduce tok/s. "
-                "Prefer a 30B MoE (--n-cpu-moe) or a smaller dense quant/model."
+                f"Estimated host RAM ({estimated_ram_gb:.2f} GB) exceeds {hardware.ram_gb:.1f} GB! "
+                "Try a smaller model (e.g. gemma-4-e4b / qwen3-8b) or reduce --ctx."
+            )
+    else:
+        usable_vram_gb = max(0.0, hardware.vram_gb - safety_margin_gb)
+        if profile.is_moe and total_moe_layers > 0:
+            fixed_vram_gb = profile.non_expert_gb + kv_gb + compute_buffer_gb
+            remaining_for_experts_gb = usable_vram_gb - fixed_vram_gb
+            per_layer_gb = profile.expert_gb_per_layer
+
+            if override_all_experts or remaining_for_experts_gb < per_layer_gb:
+                # Keep attention, shared experts, embeddings, output head, and KV cache in VRAM;
+                # offload all routed MoE experts to system RAM via tensor override.
+                use_override_tensor = True
+                override_tensor_expr = OVERRIDE_ALL_EXPERTS_EXPR
+                gpu_moe_layers = 0
+                n_cpu_moe = total_moe_layers
+                expert_vram_gb = 0.0
+                estimated_vram_gb = fixed_vram_gb
+                estimated_ram_gb = profile.expert_total_gb + DEFAULT_RAM_OVERHEAD_GB
+                if not override_all_experts and remaining_for_experts_gb < per_layer_gb:
+                    warnings.append(
+                        f"Tight VRAM at n_ctx={n_ctx} ({kv_quant_norm} KV): switched to "
+                        f'-ot "{OVERRIDE_ALL_EXPERTS_EXPR}" to keep attention & KV cache safely in VRAM.'
+                    )
+            else:
+                gpu_moe_layers = min(total_moe_layers, int(remaining_for_experts_gb // per_layer_gb))
+                n_cpu_moe = total_moe_layers - gpu_moe_layers
+                expert_vram_gb = gpu_moe_layers * per_layer_gb
+                estimated_vram_gb = fixed_vram_gb + expert_vram_gb
+                offloaded_gb = n_cpu_moe * per_layer_gb
+                estimated_ram_gb = offloaded_gb + DEFAULT_RAM_OVERHEAD_GB
+        else:
+            # Dense model: aim for 100% VRAM residency; fall back to partial -ngl if larger than VRAM.
+            total_dense_vram = profile.file_size_gb + kv_gb + compute_buffer_gb
+            if total_dense_vram <= usable_vram_gb:
+                n_gpu_layers = 99
+                non_expert_vram_gb = profile.file_size_gb
+                estimated_vram_gb = total_dense_vram
+                estimated_ram_gb = DEFAULT_RAM_OVERHEAD_GB
+            else:
+                # Reserve ~12% for embeddings/output head and split remaining transformer blocks.
+                embed_gb = min(1.5, profile.file_size_gb * 0.12)
+                layer_weights_gb = max(0.0, profile.file_size_gb - embed_gb)
+                per_layer_gb = layer_weights_gb / max(1, profile.num_layers)
+                avail_for_layers = usable_vram_gb - kv_gb - compute_buffer_gb - embed_gb
+                fit_layers = max(0, min(profile.num_layers, int(avail_for_layers // per_layer_gb)))
+                n_gpu_layers = fit_layers
+                non_expert_vram_gb = embed_gb + fit_layers * per_layer_gb
+                estimated_vram_gb = non_expert_vram_gb + kv_gb + compute_buffer_gb
+                offloaded_layers = profile.num_layers - fit_layers
+                estimated_ram_gb = offloaded_layers * per_layer_gb + DEFAULT_RAM_OVERHEAD_GB
+                warnings.append(
+                    f"Dense model ({profile.file_size_gb:.1f} GB) exceeds {hardware.vram_gb:.1f} GB VRAM; "
+                    f"splitting {fit_layers}/{profile.num_layers} layers across PCIe will reduce tok/s. "
+                    "Prefer a 30B MoE (--n-cpu-moe) or a smaller dense quant/model."
+                )
+
+        vram_headroom_gb = hardware.vram_gb - estimated_vram_gb
+        fits_vram = estimated_vram_gb <= hardware.vram_gb
+        fits_ram = estimated_ram_gb <= hardware.ram_gb
+
+        if not fits_vram:
+            warnings.append(
+                f"Estimated VRAM ({estimated_vram_gb:.2f} GB) exceeds {hardware.vram_gb:.1f} GB! "
+                "Reduce --ctx, switch KV cache to q4_0 (-ctk q4_0 -ctv q4_0), or use IQ4_XS quantization."
+            )
+        elif vram_headroom_gb < 0.5:
+            warnings.append(
+                f"Low VRAM safety headroom ({vram_headroom_gb:.2f} GB). Close GPU-heavy apps or "
+                "switch KV cache to q4_0 / increase --n-cpu-moe by 1-2 layers if CUDA OOM occurs."
             )
 
-    vram_headroom_gb = hardware.vram_gb - estimated_vram_gb
-    fits_vram = estimated_vram_gb <= hardware.vram_gb
-    fits_ram = estimated_ram_gb <= hardware.ram_gb
-
-    if not fits_vram:
-        warnings.append(
-            f"Estimated VRAM ({estimated_vram_gb:.2f} GB) exceeds {hardware.vram_gb:.1f} GB! "
-            "Reduce --ctx, switch KV cache to q4_0 (-ctk q4_0 -ctv q4_0), or use IQ4_XS quantization."
-        )
-    elif vram_headroom_gb < 0.5:
-        warnings.append(
-            f"Low VRAM safety headroom ({vram_headroom_gb:.2f} GB). Close GPU-heavy apps or "
-            "switch KV cache to q4_0 / increase --n-cpu-moe by 1-2 layers if CUDA OOM occurs."
-        )
-
-    if not fits_ram:
-        warnings.append(
-            f"Estimated host RAM ({estimated_ram_gb:.2f} GB) exceeds {hardware.ram_gb:.1f} GB!"
-        )
+        if not fits_ram:
+            warnings.append(
+                f"Estimated host RAM ({estimated_ram_gb:.2f} GB) exceeds {hardware.ram_gb:.1f} GB!"
+            )
 
     explanation = _build_explanation(
         profile=profile,
@@ -563,6 +677,7 @@ def plan_launch(
         gpu_moe_layers=gpu_moe_layers,
         total_moe_layers=total_moe_layers,
         use_override_tensor=use_override_tensor,
+        is_cpu_only=is_cpu_only,
     )
 
     return LaunchPlan(
@@ -581,7 +696,7 @@ def plan_launch(
         gpu_moe_layers=gpu_moe_layers,
         use_override_tensor=use_override_tensor,
         override_tensor_expr=override_tensor_expr,
-        flash_attn=True,
+        flash_attn=flash_attn,
         n_parallel=1,
         cache_reuse=256,
         jinja=True,
@@ -595,7 +710,7 @@ def plan_launch(
         estimated_kv_cache_gb=round(kv_gb, 2),
         non_expert_vram_gb=round(non_expert_vram_gb, 2),
         expert_vram_gb=round(expert_vram_gb, 2),
-        compute_buffer_gb=round(compute_buffer_gb, 2),
+        compute_buffer_gb=round(effective_compute_vram_gb, 2),
         vram_headroom_gb=round(vram_headroom_gb, 2),
         fits_vram=fits_vram,
         fits_ram=fits_ram,
@@ -619,9 +734,23 @@ def _build_explanation(
     gpu_moe_layers: int,
     total_moe_layers: int,
     use_override_tensor: bool,
+    is_cpu_only: bool = False,
 ) -> str:
     """Generate a clear, human-readable explanation of why these flags maximize speed."""
-    lines: list[str] = [
+    if is_cpu_only:
+        lines = [
+            f"Target: {hardware.gpu_name} + {hardware.ram_gb:.0f}GB RAM ({hardware.cpu_threads} threads).",
+            f"Budget: ~{estimated_ram_gb:.2f}GB RAM total (weights + ~{kv_gb:.2f}GB KV @ {n_ctx:,} ctx).",
+            f"CPU strategy: `-ngl 0 -t {hardware.cpu_threads}` runs pure CPU inference in system RAM "
+            "without GPU-only flags. Active parameters per token determine decode speed "
+            f"(~{profile.active_params_b:.1f}B active).",
+            "Speed & KV flags: `-np 1 --cache-reuse 256` dedicates 100% of context to your single "
+            "agent slot and reuses unchanged prompt prefixes; `--jinja --metrics --slots` enables "
+            "native tool templates and Spitha telemetry.",
+        ]
+        return "\n".join(lines)
+
+    lines = [
         f"Target: {hardware.gpu_name} ({hardware.vram_gb:.0f}GB VRAM) + "
         f"{hardware.ram_gb:.0f}GB RAM ({hardware.cpu_threads} threads).",
         f"Budget: ~{estimated_vram_gb:.2f}GB VRAM used ({vram_headroom_gb:.2f}GB headroom), "

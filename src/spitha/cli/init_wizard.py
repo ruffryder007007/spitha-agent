@@ -25,8 +25,9 @@ from spitha.config import (
     save_config,
 )
 from spitha.tuner.benchmark import inspect_server
-from spitha.tuner.hardware import RTX_4070_SUPER_64GB, custom_hardware, plan_launch
+from spitha.tuner.hardware import custom_hardware, plan_launch
 from spitha.tuner.launcher import render_bash_command, render_powershell_command
+from spitha.tuner.scan import recommend_models, scan_hardware
 
 LOCAL_PROBE_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("http://127.0.0.1:8080", "llama-server", "llama-server"),
@@ -350,12 +351,12 @@ def run_init_wizard(
         remote_idx = opt_num
         console.print(
             f"  [bold {theme.accent}]{remote_idx}.[/bold {theme.accent}] "
-            "Enter a remote LAN / Tailscale Gaming PC URL (e.g. http://100.x.x.x:8081)"
+            "Enter a remote LAN / Tailscale server URL (e.g. http://100.x.x.x:8080)"
         )
         no_server_idx = opt_num + 1
         console.print(
             f"  [bold {theme.accent}]{no_server_idx}.[/bold {theme.accent}] "
-            "No server running yet (generate a tuned llama-server launch command)"
+            "No server running yet (scan this PC & generate a tuned llama-server command)"
         )
 
         default_choice = "1" if detected else str(remote_idx)
@@ -372,27 +373,51 @@ def run_init_wizard(
             if preset_model:
                 cfg.server.model = preset_model.strip()
         elif choice == str(no_server_idx):
-            vram_raw = _ask(console, "GPU VRAM (GB)", default="12", input_fn=input_fn)
-            ram_raw = _ask(console, "System RAM (GB)", default="64", input_fn=input_fn)
-            vram_gb = _parse_float(vram_raw, 12.0)
-            ram_gb = _parse_float(ram_raw, 64.0)
-            hw = (
-                RTX_4070_SUPER_64GB
-                if (vram_gb == 12.0 and ram_gb == 64.0)
-                else custom_hardware(vram_gb=vram_gb, ram_gb=ram_gb)
+            detected_hw = scan_hardware()
+            default_vram = f"{detected_hw.vram_gb:g}"
+            default_ram = f"{detected_hw.ram_total_gb:g}"
+            console.print(
+                f"[{theme.muted}]Detected: {escape(detected_hw.gpu_name)} "
+                f"({detected_hw.vram_gb:.1f}GB VRAM) · {detected_hw.ram_total_gb:.1f}GB RAM[/{theme.muted}]"
             )
-            rec_profile = "qwen3-coder-30b-a3b" if (vram_gb + ram_gb) >= 24.0 else "qwen3-8b"
-            plan = plan_launch(rec_profile, hardware=hw, n_ctx=16384, kv_quant="q8_0")
+            vram_raw = _ask(
+                console,
+                "GPU VRAM (GB, 0 for CPU-only)",
+                default=default_vram,
+                input_fn=input_fn,
+            )
+            ram_raw = _ask(console, "System RAM (GB)", default=default_ram, input_fn=input_fn)
+            try:
+                vram_gb = max(0.0, float(vram_raw.strip()))
+            except ValueError:
+                vram_gb = detected_hw.vram_gb
+            ram_gb = _parse_float(ram_raw, max(1.0, detected_hw.ram_total_gb))
+            hw = custom_hardware(
+                vram_gb=vram_gb,
+                ram_gb=ram_gb,
+                cpu_threads=detected_hw.recommended_threads,
+                gpu_name=detected_hw.gpu_name if vram_gb == detected_hw.vram_gb else (
+                    f"Custom GPU ({vram_gb:g}GB)" if vram_gb > 0 else "CPU only"
+                ),
+            )
+            recs = recommend_models(hw, n_ctx=16384, kv_quant="q8_0")
+            if recs:
+                top_rec = recs[0]
+                plan = top_rec.launch_plan
+                fit_note = f"{top_rec.fit_label} · "
+            else:
+                plan = plan_launch("qwen3-8b", hardware=hw, n_ctx=16384, kv_quant="q8_0")
+                fit_note = ""
             ps_cmd = render_powershell_command(plan)
             sh_cmd = render_bash_command(plan)
             console.print(
                 Panel(
-                    f"[bold]Recommended profile:[/bold] {escape(plan.model_name)} "
-                    f"(~{plan.estimated_vram_gb:.1f}GB VRAM / ~{plan.estimated_ram_gb:.1f}GB RAM)\n\n"
+                    f"[bold]Recommended model:[/bold] {escape(plan.model_name)} "
+                    f"({escape(fit_note)}~{plan.estimated_vram_gb:.1f}GB VRAM / ~{plan.estimated_ram_gb:.1f}GB RAM)\n\n"
                     f"[bold]Windows PowerShell:[/bold]\n{escape(ps_cmd)}\n\n"
-                    f"[bold]Linux Bash:[/bold]\n{escape(sh_cmd)}\n\n"
-                    f"[dim]Tip: run `spitha launch hf:unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF --write-script ps1` "
-                    "to auto-download from Hugging Face.[/dim]",
+                    f"[bold]Linux / macOS Bash:[/bold]\n{escape(sh_cmd)}\n\n"
+                    f"[dim]Tip: run `spitha scan` anytime to inspect all compatible models, or "
+                    "`spitha launch hf:org/repo --write-script sh|ps1` for day-0 Hugging Face releases.[/dim]",
                     title="Tuned llama-server Launch Command",
                     border_style=theme.accent,
                 )

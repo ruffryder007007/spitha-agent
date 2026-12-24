@@ -907,3 +907,246 @@ def test_context_manager_reset_and_single_turn_compaction() -> None:
     assert len(cm.messages) == 0
     assert cm.epoch_preamble == "Clean start"
 
+
+# ---------------------------------------------------------------------------
+# Self-updater tests
+# ---------------------------------------------------------------------------
+
+
+def test_updater_detect_install_mode_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spitha import updater
+
+    # 1. git_editable inside repo checkout
+    repo = tmp_path / "spitha-repo"
+    pkg_file = repo / "src" / "spitha" / "updater.py"
+    pkg_file.parent.mkdir(parents=True)
+    pkg_file.write_text("", encoding="utf-8")
+    (repo / ".git").mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "spitha"\n', encoding="utf-8")
+    monkeypatch.setattr(updater, "_git_short_head", lambda _root, _r=None: "abc1234")
+
+    info_git = updater.detect_install_mode(package_file=pkg_file)
+    assert info_git.mode == "git_editable"
+    assert info_git.repo_root == repo.resolve()
+    assert info_git.current_commit == "abc1234"
+    assert info_git.config_path.name == "config.toml"
+    assert info_git.memory_db_path.name == "memory.db"
+
+    # 2. uv_tool layout
+    uv_pkg = (
+        tmp_path
+        / "home"
+        / ".local"
+        / "share"
+        / "uv"
+        / "tools"
+        / "spitha"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "spitha"
+        / "updater.py"
+    )
+    uv_pkg.parent.mkdir(parents=True)
+    uv_pkg.write_text("", encoding="utf-8")
+    info_uv = updater.detect_install_mode(
+        package_file=uv_pkg,
+        executable_path=tmp_path / "uv" / "tools" / "spitha" / "bin" / "python",
+    )
+    assert info_uv.mode == "uv_tool"
+    assert info_uv.repo_root is None
+
+    # 3. plain pip / venv install
+    pip_pkg = tmp_path / "venv" / "lib" / "site-packages" / "spitha" / "updater.py"
+    pip_pkg.parent.mkdir(parents=True)
+    pip_pkg.write_text("", encoding="utf-8")
+    info_pip = updater.detect_install_mode(
+        package_file=pip_pkg,
+        executable_path=tmp_path / "venv" / "bin" / "python",
+    )
+    assert info_pip.mode == "pip"
+    assert info_pip.repo_root is None
+
+
+@pytest.mark.asyncio
+async def test_updater_check_for_update_mocked_github_api(tmp_path: Path) -> None:
+    from spitha.updater import InstallInfo, check_for_update
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/commits/main"):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "9f8e7d6c5b4a32109876543210fedcba98765432",
+                    "commit": {
+                        "message": "Add spitha scan & update\n\nDetailed body",
+                        "committer": {"date": "2026-12-24T01:00:00Z"},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    install = InstallInfo(
+        mode="git_editable",
+        repo_root=tmp_path,
+        current_version="0.1.0",
+        current_commit="b580fb5",
+        config_path=tmp_path / "config.toml",
+        memory_db_path=tmp_path / "memory.db",
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        res = await check_for_update(install, client=client)
+        assert res.error == ""
+        assert res.remote_commit == "9f8e7d6"
+        assert res.remote_message == "Add spitha scan & update"
+        assert res.remote_date == "2026-12-24T01:00:00Z"
+        assert res.update_available is True
+
+        # Up-to-date commit returns False
+        install_same = InstallInfo(
+            mode="git_editable",
+            repo_root=tmp_path,
+            current_version="0.1.0",
+            current_commit="9f8e7d6",
+            config_path=tmp_path / "config.toml",
+            memory_db_path=tmp_path / "memory.db",
+        )
+        res_same = await check_for_update(install_same, client=client)
+        assert res_same.update_available is False
+
+
+def test_updater_editable_clean_pull_dirty_refusal_and_preserves_user_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from spitha import updater
+    from spitha.updater import InstallInfo, run_update
+
+    cfg_file = tmp_path / "user_config" / "config.toml"
+    cfg_file.parent.mkdir(parents=True)
+    cfg_file.write_text('theme = "amber"\n', encoding="utf-8")
+
+    mem_file = tmp_path / "user_data" / "memory.db"
+    mem_file.parent.mkdir(parents=True)
+    mem_file.write_bytes(b"SQLITE_USER_MEMORIES_SENTINEL")
+
+    install = InstallInfo(
+        mode="git_editable",
+        repo_root=tmp_path / "repo",
+        current_version="0.1.0",
+        current_commit="1111111",
+        config_path=cfg_file,
+        memory_db_path=mem_file,
+    )
+
+    # 1. Dirty working tree refusal when force=False
+    dirty_calls: list[list[str]] = []
+
+    def dirty_runner(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        dirty_calls.append(cmd)
+        if cmd == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=" M src/spitha/config.py\n", stderr="")
+        raise AssertionError(f"Unexpected command on dirty tree: {cmd}")
+
+    res_dirty = run_update(install, force=False, runner=dirty_runner)
+    assert res_dirty.success is False
+    assert res_dirty.updated is False
+    assert "uncommitted changes" in res_dirty.message.lower()
+    assert dirty_calls == [["git", "status", "--porcelain"]]
+
+    # 2. Clean editable pull + uv sync
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
+    clean_calls: list[list[str]] = []
+
+    def clean_runner(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        clean_calls.append(cmd)
+        if cmd == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd == ["git", "pull", "--ff-only", "origin", "main"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Updating 1111111..2222222\n", stderr="")
+        if cmd == ["git", "rev-parse", "--short", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="2222222\n", stderr="")
+        if cmd == ["uv", "sync"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Audited 31 packages\n", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    res_clean = run_update(install, force=False, runner=clean_runner)
+    assert res_clean.success is True
+    assert res_clean.updated is True
+    assert res_clean.previous_commit == "1111111"
+    assert res_clean.new_commit == "2222222"
+    assert res_clean.command_run == ["git", "pull", "--ff-only", "origin", "main"]
+    assert clean_calls == [
+        ["git", "status", "--porcelain"],
+        ["git", "pull", "--ff-only", "origin", "main"],
+        ["git", "rev-parse", "--short", "HEAD"],
+        ["uv", "sync"],
+    ]
+    assert res_clean.preserved_paths == [cfg_file, mem_file]
+
+    # Verify user config & SQLite memory files were completely untouched!
+    assert cfg_file.read_text(encoding="utf-8") == 'theme = "amber"\n'
+    assert mem_file.read_bytes() == b"SQLITE_USER_MEMORIES_SENTINEL"
+
+
+def test_updater_uv_tool_and_pip_upgrade(tmp_path: Path) -> None:
+    import subprocess
+
+    from spitha.updater import REPO_GIT_URL, InstallInfo, run_update
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('theme = "minimal"\n', encoding="utf-8")
+    mem_file = tmp_path / "memory.db"
+    mem_file.write_bytes(b"MEMORY_OK")
+
+    # uv_tool upgrade
+    uv_calls: list[list[str]] = []
+
+    def uv_runner(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        uv_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="Installed 1 executable: spitha\n", stderr="")
+
+    uv_install = InstallInfo(
+        mode="uv_tool",
+        repo_root=None,
+        current_version="0.1.0",
+        current_commit="b580fb5",
+        config_path=cfg_file,
+        memory_db_path=mem_file,
+    )
+    res_uv = run_update(uv_install, runner=uv_runner)
+    assert res_uv.success is True
+    assert res_uv.updated is True
+    assert uv_calls == [["uv", "tool", "install", "--force", "--upgrade", f"git+{REPO_GIT_URL}"]]
+    assert res_uv.preserved_paths == [cfg_file, mem_file]
+
+    # pip upgrade
+    pip_calls: list[list[str]] = []
+
+    def pip_runner(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        pip_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="Successfully installed spitha\n", stderr="")
+
+    pip_install = InstallInfo(
+        mode="pip",
+        repo_root=None,
+        current_version="0.1.0",
+        current_commit="",
+        config_path=cfg_file,
+        memory_db_path=mem_file,
+    )
+    res_pip = run_update(pip_install, runner=pip_runner)
+    assert res_pip.success is True
+    assert res_pip.updated is True
+    assert pip_calls[0][1:] == ["-m", "pip", "install", "--upgrade", f"git+{REPO_GIT_URL}"]
+
+    # User data untouched
+    assert cfg_file.read_text(encoding="utf-8") == 'theme = "minimal"\n'
+    assert mem_file.read_bytes() == b"MEMORY_OK"
+
+

@@ -1,4 +1,4 @@
-"""Spitha Gaming PC 30B MoE hardware planner, GGUF inspector, HF discovery, launcher, and live benchmark."""
+"""Spitha local LLM hardware scanner, planner, GGUF inspector, HF discovery, launcher, and benchmark."""
 
 from __future__ import annotations
 
@@ -54,15 +54,27 @@ from spitha.tuner.launcher import (
     render_powershell_script,
     write_launch_script,
 )
+from spitha.tuner.scan import (
+    DetectedHardware,
+    FitTier,
+    GpuVendor,
+    ModelRecommendation,
+    compute_recommended_threads,
+    recommend_models,
+    scan_hardware,
+)
 
 __all__ = [
     "BenchmarkResult",
     "DEFAULT_COMPUTE_BUFFER_GB",
     "DEFAULT_RAM_OVERHEAD_GB",
     "DEFAULT_SAFETY_MARGIN_GB",
+    "DetectedHardware",
+    "FitTier",
     "GGUFError",
     "GGUFInfo",
     "GGUF_MAGIC",
+    "GpuVendor",
     "HFLaunchRecommendation",
     "HFModelCandidate",
     "HFQuantOption",
@@ -73,6 +85,7 @@ __all__ = [
     "LaunchPlan",
     "MODEL_PROFILES",
     "ModelProfile",
+    "ModelRecommendation",
     "OVERRIDE_ALL_EXPERTS_EXPR",
     "RTX_4070_SUPER_64GB",
     "ServerInfo",
@@ -80,6 +93,7 @@ __all__ = [
     "TurnBenchResult",
     "benchmark_server",
     "build_llama_server_argv",
+    "compute_recommended_threads",
     "custom_hardware",
     "estimate_kv_cache_gb",
     "get_profile",
@@ -92,10 +106,12 @@ __all__ = [
     "parse_hf_quants",
     "parse_hf_target",
     "plan_launch",
+    "recommend_models",
     "render_bash_command",
     "render_bash_script",
     "render_powershell_command",
     "render_powershell_script",
+    "scan_hardware",
     "search_hf_gguf",
     "select_best_quant",
     "suggest_tuning",
