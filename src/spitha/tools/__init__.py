@@ -8,7 +8,13 @@ from spitha.tools.filesystem import (
     write_file,
 )
 from spitha.tools.mcp import MCPError, MCPManager
-from spitha.tools.registry import ToolHandler, ToolRegistry, create_default_registry
+from spitha.tools.registry import (
+    ToolHandler,
+    ToolOutput,
+    ToolRegistry,
+    ToolReturn,
+    create_default_registry,
+)
 from spitha.tools.shell import run_shell
 from spitha.tools.spill import SpillOutcome, SpillStore
 from spitha.tools.web import html_to_text, web_fetch, web_search
@@ -19,7 +25,9 @@ __all__ = [
     "SpillOutcome",
     "SpillStore",
     "ToolHandler",
+    "ToolOutput",
     "ToolRegistry",
+    "ToolReturn",
     "create_default_registry",
     "edit_file",
     "html_to_text",

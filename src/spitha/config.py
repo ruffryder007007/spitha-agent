@@ -56,7 +56,7 @@ class ContextConfig:
 
     n_ctx: int = 16384
     compact_threshold: float = 0.75
-    max_tool_output_chars: int = 3000
+    max_tool_output_chars: int = 8000
     keep_recent_turns: int = 2
     reserve_output_tokens: int = 2048
 
@@ -104,6 +104,7 @@ class SpithaConfig:
     workspace: Path = field(default_factory=Path.cwd)
     data_dir: Path = field(default_factory=default_data_dir)
     theme: str = "auto"
+    max_steps: int = 30
     temperature: float = 0.6
     top_p: float = 0.95
     extra_body: dict[str, Any] = field(default_factory=dict)
@@ -163,7 +164,7 @@ def load_config(path: Path | None = None, *, workspace: Path | None = None) -> S
       2. Explicit `path`, OR `./spitha.toml` (in workspace/cwd), OR user config path
          (`~/.config/spitha/config.toml` on Linux, `%APPDATA%/spitha/config.toml` on Windows)
       3. Environment variables: `SPITHA_URL`, `SPITHA_MODEL`, `SPITHA_CTX`, `SPITHA_API_KEY`,
-         `SPITHA_THEME`, `SPITHA_AGENT_NAME`, `SPITHA_USER_NAME`
+         `SPITHA_THEME`, `SPITHA_MAX_STEPS`, `SPITHA_AGENT_NAME`, `SPITHA_USER_NAME`
     """
     ws = _expand_path(workspace) if workspace is not None else Path.cwd()
     data_dir = default_data_dir()
@@ -199,6 +200,8 @@ def load_config(path: Path | None = None, *, workspace: Path | None = None) -> S
             config.data_dir = _expand_path(raw["data_dir"])
         if "theme" in raw:
             config.theme = str(raw["theme"]).strip()
+        if "max_steps" in raw:
+            config.max_steps = max(1, int(raw["max_steps"]))
         if "temperature" in raw:
             config.temperature = float(raw["temperature"])
         if "top_p" in raw:
@@ -259,6 +262,8 @@ def load_config(path: Path | None = None, *, workspace: Path | None = None) -> S
                 config.agent.style = str(agent["style"]).strip()
             if "max_identity_chars" in agent:
                 config.agent.max_identity_chars = max(0, int(agent["max_identity_chars"]))
+            if "max_steps" in agent:
+                config.max_steps = max(1, int(agent["max_steps"]))
 
         config.mcp_servers = _parse_mcp_servers(raw)
 
@@ -275,6 +280,8 @@ def load_config(path: Path | None = None, *, workspace: Path | None = None) -> S
         config.data_dir = _expand_path(env_data_dir.strip())
     if env_theme := os.environ.get("SPITHA_THEME"):
         config.theme = env_theme.strip()
+    if env_max_steps := os.environ.get("SPITHA_MAX_STEPS"):
+        config.max_steps = max(1, int(env_max_steps.strip()))
     if env_agent_name := os.environ.get("SPITHA_AGENT_NAME"):
         config.agent.name = env_agent_name.strip() or "Spitha"
     if env_user_name := os.environ.get("SPITHA_USER_NAME"):
@@ -291,6 +298,7 @@ DEFAULT_CONFIG_TEMPLATE = """\
 # Optimized for local llama-server with KV prefix caching & 30B MoE models.
 
 theme = "auto"  # "auto" | "omarchy" | "tokyo-night" | "catppuccin" | "minimal" | "amber"
+max_steps = 30
 temperature = 0.6
 top_p = 0.95
 
@@ -306,7 +314,7 @@ backend = "auto"  # "auto" | "llama-server" | "openai"
 [context]
 n_ctx = 16384
 compact_threshold = 0.75
-max_tool_output_chars = 3000
+max_tool_output_chars = 8000
 keep_recent_turns = 2
 reserve_output_tokens = 2048
 
@@ -397,6 +405,7 @@ def save_config(config: SpithaConfig, path: Path | None = None) -> Path:
         "# Optimized for local llama-server with KV prefix caching & 30B MoE models.",
         "",
         f"theme = {_toml_str(config.theme)}",
+        f"max_steps = {_toml_value(config.max_steps)}",
         f"temperature = {_toml_value(config.temperature)}",
         f"top_p = {_toml_value(config.top_p)}",
     ]
@@ -485,6 +494,7 @@ def config_to_dict(config: SpithaConfig) -> dict[str, Any]:
         "workspace": str(config.workspace),
         "data_dir": str(config.data_dir),
         "theme": config.theme,
+        "max_steps": config.max_steps,
         "temperature": config.temperature,
         "top_p": config.top_p,
         "extra_body": dict(config.extra_body),

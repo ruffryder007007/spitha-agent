@@ -1614,6 +1614,161 @@ def test_cli_launch_auto_detected_hardware_vs_explicit(monkeypatch: pytest.Monke
     assert len(scan_calls) == 1
 
 
+# ---------------------------------------------------------------------------
+# PR #3: Compact write/edit badges, shell exit=N errors, step-limit & --max-steps
+# ---------------------------------------------------------------------------
+
+
+def test_compact_write_and_edit_file_tool_badges() -> None:
+    tui = SpithaTUI(
+        agent=_FakeAgent(),
+        config=SpithaConfig(),
+        console=Console(file=io.StringIO(), force_terminal=False, width=120),
+        theme="tokyo-night",
+    )
+
+    source = '"""Main Pygame entry."""\nimport pygame\n\ndef main():\n    pass\n'
+    write_badge = tui._format_tool_badge(
+        ToolCall(id="w1", name="write_file", arguments={"path": "main.py", "content": source}),
+        ToolResult(tool_call_id="w1", name="write_file", content="Wrote 66 bytes"),
+        18.0,
+    )
+    assert "write_file(path='main.py', 5 lines," in write_badge.plain
+    assert "B)" in write_badge.plain
+    assert "import pygame" not in write_badge.plain
+    assert "content=" not in write_badge.plain
+
+    # Larger write_file shows KB
+    big_source = "x = 1\n" * 400
+    big_badge = tui._format_tool_badge(
+        ToolCall(id="w2", name="write_file", arguments={"path": "level.py", "content": big_source}),
+        ToolResult(tool_call_id="w2", name="write_file", content="ok"),
+        25.0,
+    )
+    assert "write_file(path='level.py', 400 lines, 2.3 KB)" in big_badge.plain
+
+    # edit_file shows -old/+new lines instead of raw old_text/new_text
+    edit_badge = tui._format_tool_badge(
+        ToolCall(
+            id="e1",
+            name="edit_file",
+            arguments={
+                "path": "sprites.py",
+                "old_text": "a = 1\nb = 2\nc = 3",
+                "new_text": "a = 10\nb = 20\nc = 30\nd = 40\ne = 50",
+            },
+        ),
+        ToolResult(tool_call_id="e1", name="edit_file", content="Edited sprites.py"),
+        11.0,
+    )
+    assert "edit_file(path='sprites.py', -3/+5 lines)" in edit_badge.plain
+    assert "old_text" not in edit_badge.plain
+    assert "new_text" not in edit_badge.plain
+
+
+def test_shell_error_badge_extracts_exit_code() -> None:
+    tui = SpithaTUI(
+        agent=_FakeAgent(),
+        config=SpithaConfig(),
+        console=Console(file=io.StringIO(), force_terminal=False, width=120),
+        theme="tokyo-night",
+    )
+
+    fail_badge = tui._format_tool_badge(
+        ToolCall(id="s1", name="run_shell", arguments={"command": "python -m pygame"}),
+        ToolResult(
+            tool_call_id="s1",
+            name="run_shell",
+            content="[exit_code: 1]\nModuleNotFoundError: No module named 'pygame'",
+            is_error=True,
+        ),
+        55.0,
+    )
+    plain = fail_badge.plain
+    assert "✗ run_shell(command='python -m pygame')  exit=1  55ms" in plain
+    assert "ModuleNotFoundError: No module named 'pygame'" in plain
+    assert "[exit_code: 1]" not in plain
+
+
+@pytest.mark.asyncio
+async def test_tui_step_limit_hint_and_no_duplicate_assistant_headers() -> None:
+    class _MultiToolStepLimitAgent:
+        def __init__(self) -> None:
+            self.context = _FakeContext()
+
+        async def run_turn(self, user_text: str) -> AsyncIterator[StreamEvent]:
+            yield StreamEvent(kind="token", text="Starting work.")
+            for idx in range(2):
+                call = ToolCall(
+                    id=f"c{idx}",
+                    name="write_file",
+                    arguments={"path": f"file{idx}.py", "content": "pass\n"},
+                )
+                yield StreamEvent(kind="tool_start", tool_call=call)
+                yield StreamEvent(
+                    kind="tool_end",
+                    tool_call=call,
+                    tool_result=ToolResult(
+                        tool_call_id=f"c{idx}",
+                        name="write_file",
+                        content="ok",
+                    ),
+                )
+            yield StreamEvent(kind="token", text="Completed files 0 and 1; tests remain.")
+            timings = TurnTimings(
+                ttft_ms=110.0,
+                prompt_tokens=3000,
+                cached_tokens=2900,
+                generated_tokens=12,
+                gen_tps=50.0,
+                cache_hit_ratio=2900 / 3000,
+                context_used_tokens=3000,
+                context_limit_tokens=16384,
+                epoch=1,
+            )
+            yield StreamEvent(kind="timings", timings=timings)
+            yield StreamEvent(
+                kind="done",
+                text="Completed files 0 and 1; tests remain.",
+                timings=timings,
+                metadata={"step_limit_reached": True, "max_steps": 30},
+            )
+
+    buf = io.StringIO()
+    tui = SpithaTUI(
+        agent=_MultiToolStepLimitAgent(),
+        config=SpithaConfig(),
+        console=Console(file=buf, force_terminal=False, width=120),
+        theme="tokyo-night",
+    )
+    await tui.run_turn("build game")
+    out = buf.getvalue()
+    assert out.count("┃ ⚡ Spitha") == 1
+    assert "ℹ Reached step limit (30) — type 'continue' to keep going." in out
+    assert "write_file(path='file0.py', 1 lines, 5 B)" in out
+
+
+def test_cli_max_steps_option_and_runtime_wiring(tmp_path: Path) -> None:
+    from spitha.cli.app import _build_runtime
+
+    chat_help = runner.invoke(app, ["chat", "--help"])
+    assert chat_help.exit_code == 0
+    assert "--max-steps" in _strip_ansi(chat_help.output)
+
+    ask_help = runner.invoke(app, ["ask", "--help"])
+    assert ask_help.exit_code == 0
+    assert "--max-steps" in _strip_ansi(ask_help.output)
+
+    cfg = SpithaConfig(workspace=tmp_path, data_dir=tmp_path / "data", max_steps=45)
+    cfg.memory.enabled = False
+    agent, client, _, _, _ = _build_runtime(cfg)
+    assert agent.max_steps == 45
+    import asyncio
+
+    asyncio.run(client.close())
+
+
+
 
 
 

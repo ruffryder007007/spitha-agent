@@ -62,6 +62,7 @@ def test_config_save_and_load_roundtrip(tmp_path: Path, monkeypatch: pytest.Monk
         "SPITHA_API_KEY",
         "SPITHA_DATA_DIR",
         "SPITHA_THEME",
+        "SPITHA_MAX_STEPS",
         "SPITHA_AGENT_NAME",
         "SPITHA_USER_NAME",
     ):
@@ -76,9 +77,12 @@ def test_config_save_and_load_roundtrip(tmp_path: Path, monkeypatch: pytest.Monk
     assert loaded.server.cache_prompt is True
     assert loaded.context.n_ctx == 16384
     assert loaded.context.compact_threshold == pytest.approx(0.75)
+    assert loaded.context.max_tool_output_chars == 8000
     assert loaded.memory.enabled is True
     assert loaded.theme == "auto"
+    assert loaded.max_steps == 30
     assert config_to_dict(loaded)["theme"] == "auto"
+    assert config_to_dict(loaded)["max_steps"] == 30
     assert loaded.temperature == pytest.approx(0.6)
 
 
@@ -214,6 +218,7 @@ def test_save_config_roundtrip_with_agent_identity_and_special_chars(
         workspace=tmp_path,
         data_dir=custom_data,
         theme="minimal",
+        max_steps=45,
         temperature=0.5,
         top_p=0.9,
         extra_body={"repeat_penalty": 1.05},
@@ -222,8 +227,10 @@ def test_save_config_roundtrip_with_agent_identity_and_special_chars(
     out_path = save_config(cfg, tmp_path / "spitha.toml")
     assert out_path.is_file()
 
+    monkeypatch.delenv("SPITHA_MAX_STEPS", raising=False)
     loaded = load_config(out_path, workspace=tmp_path)
     assert loaded.theme == "minimal"
+    assert loaded.max_steps == 45
     assert loaded.temperature == pytest.approx(0.5)
     assert loaded.top_p == pytest.approx(0.9)
     assert loaded.server.base_url == "http://100.64.0.10:8081"
@@ -246,12 +253,20 @@ def test_save_config_roundtrip_with_agent_identity_and_special_chars(
     assert as_dict["agent"]["name"] == 'Atlas "Σπίθα"'
     assert as_dict["agent"]["user_name"] == "Alex\\Dev"
 
-    # Env overrides for agent identity
+    # Env overrides for agent identity & max_steps
     monkeypatch.setenv("SPITHA_AGENT_NAME", "Nova")
     monkeypatch.setenv("SPITHA_USER_NAME", "Sam")
+    monkeypatch.setenv("SPITHA_MAX_STEPS", "60")
     overridden = load_config(out_path, workspace=tmp_path)
     assert overridden.agent.name == "Nova"
     assert overridden.agent.user_name == "Sam"
+    assert overridden.max_steps == 60
+
+    # [agent].max_steps TOML alias is also supported
+    monkeypatch.delenv("SPITHA_MAX_STEPS", raising=False)
+    agent_steps_toml = tmp_path / "agent_steps.toml"
+    agent_steps_toml.write_text("[agent]\nmax_steps = 22\n", encoding="utf-8")
+    assert load_config(agent_steps_toml, workspace=tmp_path).max_steps == 22
 
 
 def test_config_exists_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1148,5 +1163,116 @@ def test_updater_uv_tool_and_pip_upgrade(tmp_path: Path) -> None:
     # User data untouched
     assert cfg_file.read_text(encoding="utf-8") == 'theme = "minimal"\n'
     assert mem_file.read_bytes() == b"MEMORY_OK"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_graceful_step_limit_wrapup_preserves_kv_prefix() -> None:
+    assert "edit_file" in DEFAULT_SYSTEM_PROMPT
+    assert "relative paths" in DEFAULT_SYSTEM_PROMPT
+
+    sent_requests: list[dict[str, Any]] = []
+    call_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        if request.url.path == "/props":
+            return httpx.Response(200, json={"default_generation_settings": {"n_ctx": 16384}})
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            sent_requests.append(body)
+            call_idx += 1
+            if call_idx <= 2:
+                return _sse_response(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": f"call_{call_idx}",
+                                                "function": {
+                                                    "name": "echo",
+                                                    "arguments": json.dumps({"msg": f"step-{call_idx}"}),
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ],
+                            "timings": {
+                                "cache_n": 180 if call_idx == 2 else 0,
+                                "prompt_n": 20 if call_idx == 2 else 180,
+                                "predicted_n": 8,
+                                "predicted_per_second": 55.0,
+                            },
+                        },
+                        "[DONE]",
+                    ]
+                )
+            # Final tool-free wrap-up pass
+            return _sse_response(
+                [
+                    {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "Completed steps 1 and 2; ready to continue."},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "timings": {
+                            "cache_n": 235,
+                            "prompt_n": 18,
+                            "predicted_n": 10,
+                            "predicted_per_second": 58.0,
+                        },
+                    },
+                    "[DONE]",
+                ]
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    memory = _FakeMemory()
+    ctx = ContextManager(ContextConfig(n_ctx=16384))
+
+    async with LLMClient(ServerConfig(base_url="http://mock:8080"), transport=transport) as client:
+        default_loop = AgentLoop(client=client, context=ContextManager())
+        assert default_loop.max_steps == 30
+
+        loop = AgentLoop(client=client, context=ctx, tools=_FakeTools(), memory=memory, max_steps=2)
+        events = [e async for e in loop.run_turn("Build multi-file game")]
+
+    # 2 tool steps + 1 graceful tool-free wrap-up pass
+    assert len(sent_requests) == 3
+    assert "tools" in sent_requests[0]
+    assert "tools" in sent_requests[1]
+    assert "tools" not in sent_requests[2]
+
+    # Exact byte-for-byte KV prefix stability through the wrap-up pass!
+    m1 = sent_requests[0]["messages"]
+    m2 = sent_requests[1]["messages"]
+    m3 = sent_requests[2]["messages"]
+    assert json.dumps(m2[: len(m1)], sort_keys=True) == json.dumps(m1, sort_keys=True)
+    assert json.dumps(m3[: len(m2)], sort_keys=True) == json.dumps(m2, sort_keys=True)
+    assert m3[-1]["role"] == "user"
+    assert "Step limit reached" in m3[-1]["content"]
+
+    # Zero error events, streamed wrap-up text, and done metadata flags step_limit_reached
+    assert [e for e in events if e.kind == "error"] == []
+    streamed_text = "".join(e.text for e in events if e.kind == "token")
+    assert "Completed steps 1 and 2" in streamed_text
+
+    done = [e for e in events if e.kind == "done"][-1]
+    assert done.text == "Completed steps 1 and 2; ready to continue."
+    assert done.metadata == {"step_limit_reached": True, "max_steps": 2}
+    assert done.timings is not None
+    assert done.timings.cache_hit_ratio > 0.9
+    assert len(memory.recorded_turns) == 1
+
 
 

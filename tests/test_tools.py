@@ -17,6 +17,7 @@ from spitha.tools import (
     MCPError,
     MCPManager,
     SpillStore,
+    ToolOutput,
     ToolRegistry,
     create_default_registry,
     edit_file,
@@ -30,7 +31,7 @@ from spitha.tools import (
     write_file,
 )
 from spitha.tools.filesystem import _search_python
-from spitha.types import ToolCall, ToolSpec
+from spitha.types import ToolCall, ToolResult, ToolSpec
 
 # ---------------------------------------------------------------------------
 # SpillStore tests
@@ -38,6 +39,9 @@ from spitha.types import ToolCall, ToolSpec
 
 
 def test_spill_store_below_threshold_not_spilled(tmp_path: Path) -> None:
+    default_store = SpillStore(tmp_path)
+    assert default_store.max_chars == 8000
+
     store = SpillStore(tmp_path, max_chars=500)
     outcome = store.maybe_spill("hello world")
     assert outcome.was_spilled is False
@@ -216,6 +220,34 @@ async def test_registry_accepts_memory_tools_shapes(tmp_path: Path) -> None:
     assert r.content == "three"
 
 
+async def test_registry_structured_error_returns_and_spills(tmp_path: Path) -> None:
+    spill = SpillStore(tmp_path, max_chars=250)
+    reg = ToolRegistry(spill_store=spill)
+    big_err = "\n".join(f"err line {i}: failure details here" for i in range(1, 50))
+
+    async def ret_output() -> ToolOutput:
+        return ToolOutput(content=big_err, is_error=True)
+
+    async def ret_tuple() -> tuple[str, bool]:
+        return (big_err, True)
+
+    async def ret_result() -> ToolResult:
+        return ToolResult(tool_call_id="", name="", content=big_err, is_error=True)
+
+    reg.register(ToolSpec("err_out", "E1", {"type": "object"}), ret_output)
+    reg.register(ToolSpec("err_tup", "E2", {"type": "object"}), ret_tuple)
+    reg.register(ToolSpec("err_res", "E3", {"type": "object"}), ret_result)
+
+    for idx, name in enumerate(("err_out", "err_tup", "err_res"), start=1):
+        res = await reg.execute(ToolCall(id=f"e{idx}", name=name, arguments={}))
+        assert res.tool_call_id == f"e{idx}"
+        assert res.name == name
+        assert res.is_error is True
+        assert res.spilled_id is not None
+        assert res.original_chars == len(big_err)
+        assert f"spill_id={res.spilled_id}" in res.content
+
+
 # ---------------------------------------------------------------------------
 # Shell tool tests
 # ---------------------------------------------------------------------------
@@ -227,18 +259,21 @@ async def test_run_shell_stdout_stderr_exit_code_and_cwd(tmp_path: Path) -> None
     py = f'"{sys.executable}"'
     cmd = f'{py} -c "import os, sys; print(\'OUT:\' + os.path.basename(os.getcwd())); print(\'ERR:boom\', file=sys.stderr)"'
     out = await run_shell(cmd, cwd="subdir", workspace=tmp_path)
-    assert "[exit_code: 0]" in out
-    assert "OUT:subdir" in out
-    assert "ERR:boom" in out
+    assert out.is_error is False
+    assert "[exit_code: 0]" in out.content
+    assert "OUT:subdir" in out.content
+    assert "ERR:boom" in out.content
 
     fail = await run_shell(f'{py} -c "import sys; sys.exit(3)"', workspace=tmp_path)
-    assert "[exit_code: 3]" in fail
+    assert fail.is_error is True
+    assert "[exit_code: 3]" in fail.content
 
 
 async def test_run_shell_timeout_kills_process_and_spills_large_output(tmp_path: Path) -> None:
     py = f'"{sys.executable}"'
     timed = await run_shell(f'{py} -c "import time; time.sleep(10)"', timeout_s=0.3, workspace=tmp_path)
-    assert "timed out" in timed
+    assert timed.is_error is True
+    assert "timed out" in timed.content
 
     store = SpillStore(tmp_path, max_chars=250)
     big = await run_shell(
@@ -246,8 +281,56 @@ async def test_run_shell_timeout_kills_process_and_spills_large_output(tmp_path:
         workspace=tmp_path,
         spill_store=store,
     )
-    assert "spill_id=" in big
+    assert big.is_error is False
+    assert big.spilled_id is not None
+    assert "spill_id=" in big.content
     assert len(store.list_spills()) == 1
+
+
+async def test_run_shell_via_registry_error_status_and_spill(tmp_path: Path) -> None:
+    py = f'"{sys.executable}"'
+    spill = SpillStore(tmp_path, max_chars=250)
+    reg = create_default_registry(tmp_path, spill)
+
+    # Exit code 0 -> is_error is False
+    ok_res = await reg.execute(
+        ToolCall(id="sh1", name="run_shell", arguments={"command": f'{py} -c "print(\'ok\')"'})
+    )
+    assert ok_res.is_error is False
+    assert "[exit_code: 0]" in ok_res.content
+    assert "ok" in ok_res.content
+
+    # Non-zero exit code 2 -> is_error is True and content includes exit code 2
+    fail_res = await reg.execute(
+        ToolCall(
+            id="sh2",
+            name="run_shell",
+            arguments={"command": f'{py} -c "import sys; print(\'bad\'); sys.exit(2)"'},
+        )
+    )
+    assert fail_res.is_error is True
+    assert "[exit_code: 2]" in fail_res.content
+    assert "bad" in fail_res.content
+
+    # Large failing shell output STILL spills cleanly while keeping is_error=True
+    big_fail = await reg.execute(
+        ToolCall(
+            id="sh3",
+            name="run_shell",
+            arguments={
+                "command": (
+                    f'{py} -c "import sys; '
+                    '[print(f\'fail-row-{i}: abcdefghij\') for i in range(80)]; '
+                    'sys.exit(2)"'
+                )
+            },
+        )
+    )
+    assert big_fail.is_error is True
+    assert big_fail.spilled_id is not None
+    assert "[exit_code: 2]" in big_fail.content
+    assert f"spill_id={big_fail.spilled_id}" in big_fail.content
+    assert len(spill.list_spills()) == 1
 
 
 # ---------------------------------------------------------------------------

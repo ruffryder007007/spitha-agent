@@ -29,7 +29,7 @@ class SpillStore:
     context window and triggering premature KV-cache-invalidating compactions.
     """
 
-    def __init__(self, data_dir: Path | str, max_chars: int = 3000) -> None:
+    def __init__(self, data_dir: Path | str, max_chars: int = 8000) -> None:
         self.data_dir = Path(data_dir)
         self.spills_dir = self.data_dir / "spills"
         self.max_chars = max(200, int(max_chars))

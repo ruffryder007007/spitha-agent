@@ -3,12 +3,13 @@
 # (Windows: `%APPDATA%\spitha\config.toml`), or run `spitha init`.
 
 theme = "auto"  # "auto" (Omarchy live theme) | "tokyo-night" | "catppuccin" | "amber" | "minimal"
+max_steps = 30
 temperature = 0.6
 top_p = 0.95
 
 [server]
-# Local llama-server default; for a remote Gaming PC over LAN/Tailscale use e.g.:
-# base_url = "http://<GAMING_PC_IP>:8081"
+# Local llama-server default; for a remote host over LAN/Tailscale use e.g.:
+# base_url = "http://<HOST_IP>:8081"
 base_url = "http://127.0.0.1:8080"
 api_key = ""
 model = "local"
@@ -20,7 +21,7 @@ backend = "auto"  # "auto" | "llama-server" | "openai"
 [context]
 n_ctx = 16384
 compact_threshold = 0.75
-max_tool_output_chars = 3000
+max_tool_output_chars = 8000
 keep_recent_turns = 2
 reserve_output_tokens = 2048
 

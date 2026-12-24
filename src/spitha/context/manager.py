@@ -27,6 +27,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "Operating guidelines:\n"
     "- Be concise, accurate, and direct.\n"
     "- Use tools when inspecting files, searching code, running commands, or recalling memory.\n"
+    "- Prefer edit_file for targeted changes instead of rewriting entire files with write_file.\n"
+    "- Always use relative paths inside the workspace (never guess paths like /home/user).\n"
     "- When tool output is truncated with a spill_id, call read_spill(spill_id, start_line, end_line) "
     "to inspect only the lines you need.\n"
     "- Use memory_search to recall past decisions or preferences and memory_save to persist durable facts.\n"

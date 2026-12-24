@@ -241,6 +241,7 @@ Run `spitha init` (or `spitha config init`) to generate a config file, or copy `
 
 ```toml
 theme = "auto"
+max_steps = 30
 
 [server]
 base_url = "http://127.0.0.1:8080"
@@ -252,7 +253,7 @@ backend = "auto"
 [context]
 n_ctx = 16384
 compact_threshold = 0.75
-max_tool_output_chars = 3000
+max_tool_output_chars = 8000
 keep_recent_turns = 2
 reserve_output_tokens = 2048
 
@@ -284,6 +285,7 @@ Environment variables override config file defaults:
 - `SPITHA_CTX` — context window size (`n_ctx`)
 - `SPITHA_API_KEY` — optional Bearer API key
 - `SPITHA_THEME` — TUI theme override
+- `SPITHA_MAX_STEPS` — max tool-use steps per turn (default `30`)
 - `SPITHA_AGENT_NAME` / `SPITHA_USER_NAME` — lightweight identity overrides
 
 ---
