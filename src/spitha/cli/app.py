@@ -137,6 +137,7 @@ def _load_runtime_config(
     url: str | None = None,
     model: str | None = None,
     ctx: int | None = None,
+    max_steps: int | None = None,
     no_memory: bool = False,
 ) -> SpithaConfig:
     cfg = load_config(path=config_path, workspace=workspace)
@@ -146,6 +147,8 @@ def _load_runtime_config(
         cfg.server.model = model.strip()
     if ctx is not None:
         cfg.context.n_ctx = int(ctx)
+    if max_steps is not None:
+        cfg.max_steps = int(max_steps)
     if no_memory:
         cfg.memory.enabled = False
     return cfg
@@ -175,6 +178,7 @@ def _build_runtime(
         context=context,
         tools=registry,
         memory=memory_store,
+        max_steps=cfg.max_steps,
         max_preamble_chars=cfg.memory.max_preamble_chars,
     )
     return agent, client, memory_store, mcp_manager, spill_store
@@ -270,6 +274,10 @@ def chat(
             help="TUI color theme: auto (Omarchy/Tokyo Night), omarchy, tokyo-night, catppuccin, minimal, amber.",
         ),
     ] = None,
+    max_steps: Annotated[
+        int | None,
+        typer.Option("--max-steps", min=1, help="Max tool-use steps per turn (default 30)."),
+    ] = None,
     no_memory: Annotated[bool, typer.Option("--no-memory", help="Disable persistent SQLite memory.")] = False,
 ) -> None:
     """Launch the interactive Spitha TUI with live Markdown, themes & KV-cache HUD."""
@@ -294,6 +302,7 @@ def chat(
             url=url,
             model=model,
             ctx=ctx,
+            max_steps=max_steps,
             no_memory=no_memory,
         )
     except FileNotFoundError as exc:
@@ -340,6 +349,10 @@ def ask(
     ctx: Annotated[int | None, typer.Option("--ctx", help="Override context window size (n_ctx).")] = None,
     workspace: Annotated[Path | None, typer.Option("--workspace", help="Workspace root directory.")] = None,
     config: Annotated[Path | None, typer.Option("--config", help="Path to spitha.toml config file.")] = None,
+    max_steps: Annotated[
+        int | None,
+        typer.Option("--max-steps", min=1, help="Max tool-use steps for this turn (default 30)."),
+    ] = None,
     no_memory: Annotated[bool, typer.Option("--no-memory", help="Disable persistent SQLite memory.")] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
 ) -> None:
@@ -351,6 +364,7 @@ def ask(
             url=url,
             model=model,
             ctx=ctx,
+            max_steps=max_steps,
             no_memory=no_memory,
         )
     except FileNotFoundError as exc:

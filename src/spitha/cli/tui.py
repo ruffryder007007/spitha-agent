@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -483,6 +484,29 @@ class SpithaSlashCompleter(Completer):
                 )
 
 
+_EXIT_CODE_RE = re.compile(r"exit[_\s]code\s*[:=]\s*(-?\d+)", re.IGNORECASE)
+
+
+def _format_byte_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def _extract_exit_code(content: str) -> int | None:
+    """Extract numeric exit code from run_shell output header if present."""
+    first_line = content.splitlines()[0] if content else ""
+    match = _EXIT_CODE_RE.search(first_line) or _EXIT_CODE_RE.search(content[:200])
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
+    return None
+
+
 def _brief_args(arguments: dict[str, Any], max_len: int = 80) -> str:
     """Format tool call arguments compactly for inline badge display."""
     if not arguments:
@@ -503,6 +527,36 @@ def _brief_args(arguments: dict[str, Any], max_len: int = 80) -> str:
     if len(joined) > max_len:
         return joined[: max_len - 3] + "..."
     return joined
+
+
+def _format_tool_args(name: str, arguments: dict[str, Any], max_len: int = 80) -> str:
+    """Format tool call arguments concisely with smart summaries for write_file & edit_file."""
+    if not arguments:
+        return ""
+
+    if name == "write_file" and "path" in arguments:
+        path = str(arguments.get("path", ""))
+        content = arguments.get("content")
+        if isinstance(content, str):
+            num_bytes = len(content.encode("utf-8"))
+            line_count = len(content.splitlines()) if content else 0
+            size_str = _format_byte_size(num_bytes)
+            if line_count > 0:
+                return f"path={path!r}, {line_count} lines, {size_str}"
+            return f"path={path!r}, {size_str}"
+        return f"path={path!r}"
+
+    if name == "edit_file" and "path" in arguments:
+        path = str(arguments.get("path", ""))
+        old_text = arguments.get("old_text")
+        new_text = arguments.get("new_text")
+        if isinstance(old_text, str) and isinstance(new_text, str):
+            old_lines = len(old_text.splitlines()) if old_text else 0
+            new_lines = len(new_text.splitlines()) if new_text else 0
+            return f"path={path!r}, -{old_lines}/+{new_lines} lines"
+        return f"path={path!r}"
+
+    return _brief_args(arguments, max_len=max_len)
 
 
 def _supports_unicode(console: Console) -> bool:
@@ -1392,7 +1446,7 @@ class SpithaTUI:
         """Build a crisp 1-line tree-style tool execution badge."""
         t = self.theme
         name = result.name or (call.name if call else "tool")
-        args_str = _brief_args(call.arguments) if call else ""
+        args_str = _format_tool_args(name, call.arguments) if call else ""
         ok_glyph = "OK" if self._ascii_only else "✓"
         err_glyph = "ERR" if self._ascii_only else "✗"
         branch = ("`- " if is_last else "|- ") if self._ascii_only else ("└─ " if is_last else "├─ ")
@@ -1406,6 +1460,10 @@ class SpithaTUI:
         badge.append(name, style=f"bold {t.accent}")
         if args_str:
             badge.append(f"({args_str})", style=t.muted)
+        if result.is_error and name == "run_shell":
+            exit_code = _extract_exit_code(result.content)
+            if exit_code is not None:
+                badge.append(f"  exit={exit_code}", style=f"bold {t.error}")
         badge.append(f"  {duration_ms:.0f}ms", style=t.muted)
         if result.spilled_id:
             badge.append(
@@ -1413,8 +1471,11 @@ class SpithaTUI:
                 style=f"bold {t.warning}",
             )
         if result.is_error:
-            preview = " ".join(result.content.strip().split())
-            if preview:
+            raw_lines = result.content.strip().splitlines()
+            if name == "run_shell" and raw_lines and _EXIT_CODE_RE.search(raw_lines[0]):
+                raw_lines = raw_lines[1:]
+            preview = " ".join(" ".join(raw_lines).split())
+            if preview and preview != "(no output)":
                 if len(preview) > 100:
                     preview = preview[:97] + "..."
                 badge.append(f" — {preview}", style=t.error)
@@ -1444,6 +1505,8 @@ class SpithaTUI:
         printed_plain_text = False
         assistant_header_printed = False
         interrupted = False
+        step_limit_reached = False
+        step_limit_max = 0
 
         answer_all_parts: list[str] = []
         md_parts: list[str] = []
@@ -1630,11 +1693,12 @@ class SpithaTUI:
                     _stop_think_live(print_summary=True)
                     _stop_md_live()
                     _stop_tool_live()
-                    assistant_header_printed = False
                     if event.tool_call is not None:
                         tool_starts[event.tool_call.id] = (event.tool_call, time.perf_counter())
                         if use_live:
-                            args_str = _brief_args(event.tool_call.arguments)
+                            args_str = _format_tool_args(
+                                event.tool_call.name, event.tool_call.arguments
+                            )
                             call_desc = (
                                 f"{event.tool_call.name}({args_str})"
                                 if args_str
@@ -1693,6 +1757,12 @@ class SpithaTUI:
                         _emit(is_r, seg)
                     if event.text and not answer_all_parts:
                         answer_all_parts.append(event.text)
+                    if event.metadata.get("step_limit_reached"):
+                        step_limit_reached = True
+                        step_limit_max = int(
+                            event.metadata.get("max_steps", getattr(self.config, "max_steps", 30))
+                            or 30
+                        )
 
             for is_r, seg in splitter.flush():
                 _emit(is_r, seg)
@@ -1711,6 +1781,17 @@ class SpithaTUI:
         if interrupted:
             self.console.print(f"[{t.warning}]\\[interrupted][/{t.warning}]\n")
             return last_timings
+
+        if step_limit_reached:
+            info_icon = "i" if self._ascii_only else "ℹ"
+            dash = "--" if self._ascii_only else "—"
+            self.console.print(
+                Text(
+                    f"  {info_icon} Reached step limit ({step_limit_max}) {dash} "
+                    "type 'continue' to keep going.",
+                    style=f"italic {t.muted}",
+                )
+            )
 
         if last_timings is not None:
             self.console.print(

@@ -21,7 +21,17 @@ from spitha.tools.spill import SpillStore
 from spitha.tools.web import web_fetch, web_search
 from spitha.types import ToolCall, ToolResult, ToolSpec
 
-ToolHandler = Callable[..., Awaitable[str | ToolResult] | str | ToolResult]
+
+@dataclass(slots=True)
+class ToolOutput:
+    """Lightweight handler return value carrying error status alongside content."""
+
+    content: str
+    is_error: bool = False
+
+
+ToolReturn = str | ToolResult | ToolOutput | tuple[str, bool]
+ToolHandler = Callable[..., Awaitable[ToolReturn] | ToolReturn]
 
 
 def _canonicalize(value: Any) -> Any:
@@ -137,21 +147,39 @@ class ToolRegistry:
                 is_error=True,
             )
 
-        if isinstance(raw, ToolResult):
-            if not raw.tool_call_id:
-                raw.tool_call_id = call.id
-            if not raw.name:
-                raw.name = call.name
-            return raw
+        is_error = False
+        already_spilled_id: str | None = None
+        original_chars: int | None = None
 
-        text = raw if isinstance(raw, str) else str(raw)
-        if self.spill_store is not None and entry.auto_spill:
+        if isinstance(raw, ToolResult):
+            text = raw.content
+            is_error = raw.is_error
+            already_spilled_id = raw.spilled_id
+            original_chars = raw.original_chars if raw.original_chars else None
+        elif isinstance(raw, ToolOutput):
+            text = raw.content
+            is_error = raw.is_error
+        elif (
+            isinstance(raw, tuple)
+            and len(raw) == 2
+            and isinstance(raw[0], str)
+            and isinstance(raw[1], bool)
+        ):
+            text, is_error = raw
+        else:
+            text = raw if isinstance(raw, str) else str(raw)
+
+        if (
+            self.spill_store is not None
+            and entry.auto_spill
+            and already_spilled_id is None
+        ):
             outcome = self.spill_store.maybe_spill(text)
             return ToolResult(
                 tool_call_id=call.id,
                 name=call.name,
                 content=outcome.content,
-                is_error=False,
+                is_error=is_error,
                 spilled_id=outcome.spilled_id,
                 original_chars=outcome.original_chars,
             )
@@ -160,9 +188,9 @@ class ToolRegistry:
             tool_call_id=call.id,
             name=call.name,
             content=text,
-            is_error=False,
-            spilled_id=None,
-            original_chars=len(text),
+            is_error=is_error,
+            spilled_id=already_spilled_id,
+            original_chars=original_chars if original_chars is not None else len(text),
         )
 
 
@@ -322,7 +350,7 @@ def create_default_registry(
             command: str,
             cwd: str | None = None,
             timeout_s: int = 60,
-        ) -> str:
+        ) -> ToolResult:
             return await run_shell(command, cwd=cwd, timeout_s=timeout_s, workspace=ws)
 
         registry.register(
@@ -388,6 +416,7 @@ def create_default_registry(
                 },
             ),
             _web_fetch,
+            auto_spill=False,
         )
 
     # --- Lazy MCP meta-tools (ONLY 2 tiny static tools, never bloated schemas!) ---
@@ -430,4 +459,4 @@ def create_default_registry(
     return registry
 
 
-__all__ = ["ToolHandler", "ToolRegistry", "create_default_registry"]
+__all__ = ["ToolHandler", "ToolOutput", "ToolRegistry", "ToolReturn", "create_default_registry"]

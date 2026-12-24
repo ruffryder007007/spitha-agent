@@ -103,7 +103,7 @@ class AgentLoop:
         tools: Any | None = None,
         memory: Any | None = None,
         *,
-        max_steps: int = 12,
+        max_steps: int = 30,
         session_id: str | None = None,
         max_preamble_chars: int = 1600,
     ) -> None:
@@ -348,11 +348,59 @@ class AgentLoop:
                 self.context.add_tool_result(result)
                 yield StreamEvent(kind="tool_end", tool_call=call, tool_result=result)
 
-        yield StreamEvent(
-            kind="error",
-            text=f"Reached maximum tool steps ({self.max_steps}) without final answer.",
+        # Graceful step-limit wrap-up: append-only user nudge preserves ~99% KV cache
+        # and runs one final tool-free pass so the user gets a clean progress summary.
+        self.context.add_user(
+            "Step limit reached. Briefly summarize what you completed and what remains "
+            "so I can reply 'continue' if needed."
         )
-        yield StreamEvent(kind="done", timings=last_timings)
+        wrap_tokens: list[str] = []
+        wrap_timings: TurnTimings | None = None
+        try:
+            async for event in self.client.stream_chat(
+                self.context.to_openai_messages(),
+                tools=None,
+            ):
+                if event.kind in ("token", "reasoning"):
+                    if event.kind == "token":
+                        wrap_tokens.append(event.text)
+                    yield event
+                elif event.kind == "timings" and event.timings is not None:
+                    wrap_timings = event.timings
+                elif event.kind == "done" and wrap_timings is None and event.timings is not None:
+                    wrap_timings = event.timings
+        except (LLMError, Exception) as exc:  # noqa: BLE001
+            yield StreamEvent(kind="error", text=str(exc))
+            yield StreamEvent(
+                kind="done",
+                timings=last_timings,
+                metadata={"step_limit_reached": True, "max_steps": self.max_steps},
+            )
+            return
+
+        wrap_text = "".join(wrap_tokens)
+        self.context.add_assistant(wrap_text)
+
+        if wrap_timings is not None:
+            if wrap_timings.prompt_tokens > 0:
+                self.context.record_server_tokens(
+                    wrap_timings.prompt_tokens,
+                    wrap_timings.generated_tokens,
+                )
+            wrap_timings.context_used_tokens = self.context.estimate_context_tokens()
+            wrap_timings.context_limit_tokens = self.context.config.n_ctx
+            wrap_timings.epoch = self.context.epoch
+            self.session_timings.append(wrap_timings)
+            last_timings = wrap_timings
+            yield StreamEvent(kind="timings", timings=wrap_timings)
+
+        await self._record_turn_in_memory(user_input, wrap_text)
+        yield StreamEvent(
+            kind="done",
+            text=wrap_text,
+            timings=last_timings,
+            metadata={"step_limit_reached": True, "max_steps": self.max_steps},
+        )
 
 
 __all__ = ["AgentLoop", "parse_fallback_tool_calls"]

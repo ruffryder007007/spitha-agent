@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from spitha.tools.spill import SpillStore
+from spitha.types import ToolResult
 
 
 def _resolve_cwd(cwd: str | None, workspace: Path | None) -> Path:
@@ -95,11 +96,12 @@ async def run_shell(
     workspace: Path | None = None,
     spill_store: SpillStore | None = None,
     shell: str | None = None,
-) -> str:
+) -> ToolResult:
     """Execute a shell command asynchronously and capture combined stdout/stderr.
 
     Works on both Linux/macOS (POSIX shell via ``start_new_session``) and Windows
     (``cmd.exe`` via ``create_subprocess_shell`` or ``powershell.exe`` when requested).
+    Returns a :class:`ToolResult` with ``is_error=True`` on non-zero exit or timeout.
     """
     if not command or not command.strip():
         raise ValueError("command must not be empty")
@@ -155,14 +157,31 @@ async def run_shell(
     text = raw_output.decode("utf-8", errors="replace").rstrip("\r\n")
     if timed_out:
         header = f"[exit_code: -1 (timed out after {timeout_s}s)]"
+        is_error = True
     else:
         header = f"[exit_code: {proc.returncode}]"
+        is_error = proc.returncode != 0
 
     formatted = f"{header}\n{text}" if text else f"{header}\n(no output)"
 
     if spill_store is not None:
-        return spill_store.maybe_spill(formatted).content
-    return formatted
+        outcome = spill_store.maybe_spill(formatted)
+        return ToolResult(
+            tool_call_id="",
+            name="run_shell",
+            content=outcome.content,
+            is_error=is_error,
+            spilled_id=outcome.spilled_id,
+            original_chars=outcome.original_chars,
+        )
+    return ToolResult(
+        tool_call_id="",
+        name="run_shell",
+        content=formatted,
+        is_error=is_error,
+        spilled_id=None,
+        original_chars=len(formatted),
+    )
 
 
 __all__ = ["run_shell"]
